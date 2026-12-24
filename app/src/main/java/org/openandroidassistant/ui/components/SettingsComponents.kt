@@ -183,6 +183,31 @@ fun <T> ChoiceGroup(choices: List<Choice<T>>, selected: T, onSelect: (T) -> Unit
   }
 }
 
+/**
+ * What an edit dialog does on a tap outside it or Back: closes it if nothing was changed, otherwise asks
+ * first, so a stray tap can't throw away what was typed. Its Cancel button still closes without asking.
+ */
+@Composable
+private fun rememberDiscardGuard(changed: Boolean, close: () -> Unit): () -> Unit {
+  var asking by remember { mutableStateOf(false) }
+  if (asking) {
+    AlertDialog(
+      onDismissRequest = { asking = false },
+      title = { Text("Discard changes?") },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            asking = false
+            close()
+          }
+        ) { Text("Discard") }
+      },
+      dismissButton = { TextButton(onClick = { asking = false }) { Text("Keep editing") } },
+    )
+  }
+  return { if (changed) asking = true else close() }
+}
+
 /** A text value edited in a dialog. */
 @Composable
 fun TextRow(
@@ -214,7 +239,7 @@ fun TextRow(
     var draft by remember { mutableStateOf(value) }
     val problem = validate(draft.trim())
     AlertDialog(
-      onDismissRequest = { editing = false },
+      onDismissRequest = rememberDiscardGuard(changed = draft.trim() != value.trim()) { editing = false },
       title = { Text(title) },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -268,7 +293,7 @@ fun SecretRow(title: String, value: String?, help: String? = null, onSave: (Stri
     var draft by remember { mutableStateOf(value.orEmpty()) }
     var reveal by remember { mutableStateOf(false) }
     AlertDialog(
-      onDismissRequest = { editing = false },
+      onDismissRequest = rememberDiscardGuard(changed = draft.trim() != value.orEmpty()) { editing = false },
       title = { Text(title) },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -320,7 +345,7 @@ fun LoginRow(title: String, username: String?, password: String?, onSave: (usern
     var reveal by remember { mutableStateOf(false) }
     val problem = if (':' in user) "No colons in the username." else null
     AlertDialog(
-      onDismissRequest = { editing = false },
+      onDismissRequest = rememberDiscardGuard(changed = user.trim() != username.orEmpty() || pass != password.orEmpty()) { editing = false },
       title = { Text(title) },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -422,7 +447,7 @@ private fun HeaderDialog(header: ExtraHeader?, onDismiss: () -> Unit, onSave: (E
   var value by remember { mutableStateOf(header?.value.orEmpty()) }
   val problem = headerProblem(name.trim(), value.trim())
   AlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = rememberDiscardGuard(changed = name.trim() != header?.name.orEmpty() || value.trim() != header?.value.orEmpty(), close = onDismiss),
     title = { Text(if (header == null) "Add header" else "Header") },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
