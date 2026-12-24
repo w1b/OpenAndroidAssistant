@@ -12,6 +12,7 @@ import javax.inject.Singleton
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -35,7 +36,8 @@ class Earcons @Inject constructor() {
     DISMISSED,
   }
 
-  fun play(cue: Cue) {
+  /** Plays [cue]; the job ends when it has played. */
+  fun play(cue: Cue): Job =
     scope.launch {
       val pcm =
         when (cue) {
@@ -46,7 +48,6 @@ class Earcons @Inject constructor() {
         }
       playPcm(pcm)
     }
-  }
 
   private fun tone(freqHz: Double, durationMs: Int, gain: Double = 0.5): ShortArray {
     val n = SAMPLE_RATE * durationMs / 1000

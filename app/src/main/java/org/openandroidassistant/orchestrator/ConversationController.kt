@@ -97,6 +97,8 @@ private const val NO_SPEECH_MS = 8_000L
 private const val MAX_TURN_MS = 120_000L
 /** Keep a little silence after speech so endings aren't clipped. */
 private const val RETAINED_TAIL_MS = 200L
+/** Without echo cancellation the listening chime sounds like speech: ignored until this long after it played. */
+private const val CHIME_ECHO_TAIL_MS = 250L
 /** After the approval prompt stops playing, its echo is still filtered this long. */
 private const val PROMPT_ECHO_TAIL_MS = 600L
 /** Voice approval: decline if nothing is said in this long after the prompt. */
@@ -419,7 +421,10 @@ constructor(
         nativeWebSearch = nativeSearch,
         unavailable = unavailable(settings, realtime = false),
       )
-    if (model.isLocal && router.local.loadState.value != LoadState.Ready) update { it.copy(phase = AssistantPhase.WAKING_UP) }
+    // Not while the user is speaking: the model loads behind the waveform, and capture shows Waking up after.
+    if (model.isLocal && router.local.loadState.value != LoadState.Ready) {
+      update { if (it.phase == AssistantPhase.LISTENING) it else it.copy(phase = AssistantPhase.WAKING_UP) }
+    }
     val session = model.openSession(setup.spec)
     val toolContext = ToolContext(context, settings, HandleTable(), location)
     val loop =
@@ -457,6 +462,16 @@ constructor(
     conv = null
     runCatching { c.session.close() }
     if (c.model.isLocal) scope.launch { warmLocalModel() }
+  }
+
+  /**
+   * Loads the on-device model ahead of time (load at startup). The settings go to the model first: before them it
+   * doesn't know whether to hear, and would load without its ears only to reload them for the first conversation.
+   */
+  suspend fun preloadLocalModel() {
+    router.active(settingsRepository.current())
+    router.local.prepare()
+    warmLocalModel()
   }
 
   /** Prepares the next on-device conversation while idle (see OmniChatModel.warmUp). */
@@ -653,8 +668,10 @@ constructor(
       deliverNotice("Speech recognition isn't downloaded yet. You can type instead, or get it in the app.")
       return null
     }
-    update { it.copy(phase = AssistantPhase.LISTENING, liveTranscript = "", waveform = emptyList(), micLevel = 0f) }
-    earcons.play(Earcons.Cue.LISTENING)
+    // The kind too: the conversation (which also sets it) may still be opening, e.g. while the model loads.
+    update { it.copy(phase = AssistantPhase.LISTENING, modelKind = kind, liveTranscript = "", waveform = emptyList(), micLevel = 0f) }
+    val chimeHeardUntil = AtomicLong(Long.MAX_VALUE)
+    earcons.play(Earcons.Cue.LISTENING).invokeOnCompletion { chimeHeardUntil.set(SystemClock.elapsedRealtime() + CHIME_ECHO_TAIL_MS) }
     Log.i(PERF_TAG, "listening kind=$kind")
     val endNow = CompletableDeferred<Unit>().also { endTurnNow = it }
     val endpointer = Endpointer(EndpointConfig(silenceTimeoutMs = TURN_SILENCE_MS, noSpeechTimeoutMs = NO_SPEECH_MS, maxTurnMs = MAX_TURN_MS))
@@ -663,16 +680,24 @@ constructor(
     val wave = ArrayDeque<Float>()
     var reason: EndReason? = null
     var transcript = ""
+    var wakeSamples = 0
     val startedAt = SystemClock.elapsedRealtime()
     try {
       withContext(Dispatchers.IO) {
-        audioBus.listen { frame ->
+        audioBus.listenFrames { mic ->
+          val frame = mic.pcm
           frame.forEach(pcm::add)
-          val speaking = detector.isSpeech(frame)
+          // The chime, heard by a mic that doesn't cancel it, isn't the user starting to speak.
+          val speaking = detector.isSpeech(frame) && (mic.echoCancelled || SystemClock.elapsedRealtime() >= chimeHeardUntil.get())
           stream?.let { transcript = it.accept(frame, speaking) }
           if (endNow.isCompleted) {
             reason = EndReason.SILENCE
-            return@listen true
+            return@listenFrames true
+          }
+          // The wake word and the pause after it: kept, but the request (and its timeouts) starts after them.
+          if (mic.wakeWord) {
+            wakeSamples += frame.size
+            return@listenFrames false
           }
           val level = frame.rms()
           wave.addLast((level * 6f).coerceIn(0f, 1f))
@@ -704,9 +729,13 @@ constructor(
     val finalText = stream?.use { it.finish() }?.asSentence()
     if (stream != null) Log.i(PERF_TAG, "stt_final_ms=${SystemClock.elapsedRealtime() - finishStart}")
     if (BuildConfig.DEBUG && finalText != null) Log.d(TAG, "transcript: \"$finalText\"")
-    Log.i(PERF_TAG, "capture_done audio_ms=${pcm.size * 1000L / SAMPLE_RATE} elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
+    Log.i(PERF_TAG, "capture_done audio_ms=${pcm.size * 1000L / SAMPLE_RATE} wake_ms=${wakeSamples * 1000L / SAMPLE_RATE} elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
     earcons.play(Earcons.Cue.ACKNOWLEDGED)
-    update { it.copy(phase = AssistantPhase.THINKING, micLevel = 0f) }
+    // Done speaking before the on-device model finished loading: say so (the load-state collector moves on to Thinking).
+    val waking = conv == null && settings.effectiveProvider == org.openandroidassistant.proto.ModelProvider.PROVIDER_LOCAL && router.local.loadState.value == LoadState.Loading
+    update { it.copy(phase = if (waking) AssistantPhase.WAKING_UP else AssistantPhase.THINKING, micLevel = 0f) }
+    // It may have become ready just before that update landed, after the collector looked.
+    if (waking && router.local.loadState.value == LoadState.Ready) update { if (it.phase == AssistantPhase.WAKING_UP) it.copy(phase = AssistantPhase.THINKING) else it }
     if (kind == ModelKind.TEXT_ONLY && finalText.isNullOrBlank()) return null
     return Captured(pcm = pcm.toShortArray(), text = finalText)
   }

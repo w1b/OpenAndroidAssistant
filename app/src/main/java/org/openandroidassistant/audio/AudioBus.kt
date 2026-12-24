@@ -9,7 +9,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.util.Log
+import java.io.ByteArrayInputStream
 import java.io.InputStream
+import java.io.SequenceInputStream
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -32,12 +34,19 @@ const val SAMPLE_RATE = 16_000
 const val FRAME_SAMPLES = SAMPLE_RATE / 50
 
 /**
+ * One 20 ms frame. [wakeWord]: part of the wake word's lookback (the wake word and the moments
+ * around it), not live audio: worth hearing, but the user's request starts after it.
+ * [echoCancelled]: false when our own sounds (earcons, speech) come through, as on a handoff.
+ */
+class MicFrame(val pcm: ShortArray, val wakeWord: Boolean = false, val echoCancelled: Boolean = true)
+
+/**
  * The one shared microphone pipeline. It captures with `VOICE_COMMUNICATION` (hardware echo
  * cancellation, so the mic can stay open while the assistant speaks) and fans frames out to
  * every consumer: endpointer, waveform, speech-to-text, turn recorder.
  *
  * Right after a wake word, the frames come from LibreWakeWord's handoff stream instead (the wake
- * prefix followed by live audio), until [detachHandoff].
+ * word's lookback, marked [MicFrame.wakeWord], followed by live audio), until [detachHandoff].
  */
 @Singleton
 class AudioBus @Inject constructor() {
@@ -46,12 +55,13 @@ class AudioBus @Inject constructor() {
   private val leases = AtomicInteger(0)
   private var captureJob: Job? = null
   @Volatile private var handoff: InputStream? = null
+  @Volatile private var handoffPrefix: (() -> ByteArray?)? = null
 
   private val _frames =
-    MutableSharedFlow<ShortArray>(replay = 0, extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    MutableSharedFlow<MicFrame>(replay = 0, extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
   /** 20 ms 16 kHz mono PCM frames while capture is running. */
-  val frames: SharedFlow<ShortArray> = _frames
+  val frames: SharedFlow<MicFrame> = _frames
 
   /** Holds the microphone open until closed. */
   @Synchronized
@@ -68,11 +78,15 @@ class AudioBus @Inject constructor() {
     }
   }
 
-  /** Use [stream] (16 kHz mono PCM16) as the mic until [detachHandoff]. */
+  /**
+   * Use [stream] (16 kHz mono PCM16) as the mic until [detachHandoff]. [wakePrefix] (blocking, read
+   * once when capture starts) gives the wake word's lookback, which plays first, marked as such.
+   */
   @Synchronized
-  fun attachHandoff(stream: InputStream) {
+  fun attachHandoff(stream: InputStream, wakePrefix: (() -> ByteArray?)? = null) {
     handoff?.let { runCatching { it.close() } }
     handoff = stream
+    handoffPrefix = wakePrefix
     if (leases.get() > 0) {
       stop()
       start()
@@ -84,6 +98,7 @@ class AudioBus @Inject constructor() {
   fun detachHandoff() {
     val stream = handoff ?: return
     handoff = null
+    handoffPrefix = null
     runCatching { stream.close() }
     if (leases.get() > 0) {
       stop()
@@ -93,7 +108,9 @@ class AudioBus @Inject constructor() {
 
   private fun start() {
     val stream = handoff
-    captureJob = scope.launch { if (stream != null) readHandoff(stream) else record() }
+    // Read once: a restart (attaching while listening) continues the live audio without replaying it.
+    val prefix = handoffPrefix.also { handoffPrefix = null }
+    captureJob = scope.launch { if (stream != null) readHandoff(stream, prefix) else record() }
   }
 
   private fun stop() {
@@ -101,18 +118,24 @@ class AudioBus @Inject constructor() {
     captureJob = null
   }
 
-  private suspend fun readHandoff(stream: InputStream) {
+  private suspend fun readHandoff(live: InputStream, wakePrefix: (() -> ByteArray?)?) {
     val bytes = ByteArray(FRAME_SAMPLES * 2)
     try {
+      val prefix = wakePrefix?.let { runCatching(it).onFailure { e -> Log.w(TAG, "no wake word lookback", e) }.getOrNull() } ?: ByteArray(0)
+      val stream = if (prefix.isEmpty()) live else SequenceInputStream(ByteArrayInputStream(prefix), live)
+      var read = 0L
       while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+        // A frame that starts in the lookback belongs to it.
+        val wakeWord = read < prefix.size
         var filled = 0
         while (filled < bytes.size) {
           val n = stream.read(bytes, filled, bytes.size - filled)
           if (n < 0) return
           filled += n
         }
+        read += filled
         val frame = ShortArray(FRAME_SAMPLES) { i -> ((bytes[2 * i].toInt() and 0xFF) or (bytes[2 * i + 1].toInt() shl 8)).toShort() }
-        _frames.emit(frame)
+        _frames.emit(MicFrame(frame, wakeWord, echoCancelled = false))
       }
     } catch (e: Exception) {
       Log.i(TAG, "handoff stream ended: ${e.message}")
@@ -164,7 +187,7 @@ class AudioBus @Inject constructor() {
           if (n <= 0) break
           filled += n
         }
-        if (filled == buffer.size) _frames.emit(buffer.copyOf())
+        if (filled == buffer.size) _frames.emit(MicFrame(buffer.copyOf()))
       }
     } finally {
       runCatching { record.stop() }
@@ -176,7 +199,10 @@ class AudioBus @Inject constructor() {
    * Listens until [stop] returns true. The mic starts only once this listener is subscribed, so
    * no frame is lost between starting capture and listening (a wake-word prefix arrives at once).
    */
-  suspend fun listen(stop: suspend (ShortArray) -> Boolean) {
+  suspend fun listen(stop: suspend (ShortArray) -> Boolean) = listenFrames { stop(it.pcm) }
+
+  /** [listen], with each frame's [MicFrame.wakeWord]. */
+  suspend fun listenFrames(stop: suspend (MicFrame) -> Boolean) {
     var lease: AutoCloseable? = null
     try {
       frames.onSubscription { lease = acquire() }.first { stop(it) }

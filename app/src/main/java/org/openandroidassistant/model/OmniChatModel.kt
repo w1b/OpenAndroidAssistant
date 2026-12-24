@@ -19,6 +19,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,6 +87,11 @@ constructor(
           engine = load(ears)
         }
         _loadState.value = LoadState.Ready
+      } catch (e: CancellationException) {
+        // Whoever wanted it left (e.g. the overlay was closed): not a failure. The load itself
+        // can't be interrupted, so it may well have finished.
+        _loadState.value = if (engine?.let { it.hears == ears } == true) LoadState.Ready else LoadState.Unloaded
+        throw e
       } catch (e: Throwable) {
         Log.e(TAG, "load failed", e)
         _loadState.value = LoadState.Failed(e.message ?: "The model couldn't be loaded")

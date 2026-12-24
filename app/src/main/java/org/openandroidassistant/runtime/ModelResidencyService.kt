@@ -40,10 +40,7 @@ class ModelResidencyService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
     scope.launch {
-      runCatching {
-        localModel.prepare()
-        controller.warmLocalModel()
-      }
+      runCatching { controller.preloadLocalModel() }
     }
     return START_STICKY
   }

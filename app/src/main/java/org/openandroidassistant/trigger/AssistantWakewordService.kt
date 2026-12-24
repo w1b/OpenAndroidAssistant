@@ -29,9 +29,11 @@ class AssistantWakewordService : WakewordConsumerService() {
 
   override fun onMicrophoneHandoff(event: WakewordEvent, handoff: MicrophoneHandoff) {
     try {
-      val capture = handoff.openAudioCapture(this, includeWakeword = true)
+      // The lookback goes in separately so the mic can mark it: it ends in the pause before the
+      // request, which would otherwise read as the end of the turn.
+      val capture = handoff.openAudioCapture(this, includeWakeword = false)
       // Closing the stream (when the first turn ends) also closes the handoff.
-      audioBus.attachHandoff(capture)
+      audioBus.attachHandoff(capture, wakePrefix = { handoff.awaitWakewordPrefix()?.toByteArray() })
     } catch (e: Throwable) {
       Log.w(TAG, "Microphone handoff failed; listening on our own recorder", e)
       handoff.close()
