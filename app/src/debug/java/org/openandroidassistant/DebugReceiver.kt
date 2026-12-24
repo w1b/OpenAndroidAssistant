@@ -58,7 +58,7 @@ class DebugReceiver : BroadcastReceiver() {
           }
           intent.getStringExtra("openrouter_model")?.let { b.setOpenrouterModel(it).setOpenrouterModelInfoCached(false) }
           intent.getStringExtra("openrouter_reasoning")?.let { b.openrouterReasoning = it }
-          intent.getStringExtra("local_model")?.let { b.localModel = it }
+          if (intent.hasExtra("local_hearing")) b.localHearing = intent.getBooleanExtra("local_hearing", false)
           intent.getStringExtra("searxng_url")?.let { b.searxngUrl = it }
           intent.getStringExtra("web_search")?.let { mode ->
             val m = org.openandroidassistant.proto.WebSearchMode.valueOf("WEB_SEARCH_" + mode.uppercase())

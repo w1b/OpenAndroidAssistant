@@ -93,7 +93,7 @@ fun SettingsHome(vm: SettingsViewModel, onBack: () -> Unit, open: (String) -> Un
 
 private fun modelSummary(s: org.openandroidassistant.proto.AssistantSettings): String =
   when (s.effectiveProvider) {
-    ModelProvider.PROVIDER_LOCAL -> "On device · " + org.openandroidassistant.data.model.LocalModel.byId(s.localModel).displayName
+    ModelProvider.PROVIDER_LOCAL -> "On device · LFM3 Omni"
     ModelProvider.PROVIDER_OPENAI -> "OpenAI · ${s.openaiModel.ifBlank { SettingsDefaults.OPENAI_MODEL }}"
     ModelProvider.PROVIDER_OPENAI_REALTIME -> "GPT-Live"
     else -> "OpenRouter · ${s.openrouterModelName.ifBlank { s.openrouterModel.ifBlank { SettingsDefaults.OPENROUTER_MODEL_NAME } }}"
@@ -106,6 +106,7 @@ fun ModelSettings(vm: SettingsViewModel, onBack: () -> Unit, openPicker: () -> U
   val s by vm.settings.collectAsState()
   val secrets by vm.secrets.collectAsState()
   val local by vm.localModel.collectAsState()
+  val ears by vm.localEars.collectAsState()
   SettingsPage("Model", onBack) {
     Explanation("The assistant runs on one model at a time. Speech-to-text and text-to-speech always run on your phone.")
     ChoiceGroup(
@@ -153,14 +154,16 @@ fun ModelSettings(vm: SettingsViewModel, onBack: () -> Unit, openPicker: () -> U
       }
       else -> {
         SectionHeader("On-device model")
-        ChoiceGroup(
-          org.openandroidassistant.data.model.LocalModel.entries.map { Choice(it.id, it.displayName, it.summary) },
-          org.openandroidassistant.data.model.LocalModel.byId(s.localModel).id,
-        ) { id -> vm.update { it.setLocalModel(id) } }
+        Explanation("LFM3 Omni by Liquid AI, a 1 GB download.")
         LocalModelRow(local) { vm.download("llm") }
         SwitchRow("Load at startup", "Keeps the model in memory so it answers sooner, using memory other apps could have.", s.loadModelOnBoot) { v ->
           vm.update { it.setLoadModelOnBoot(v) }
         }
+        SectionHeader("Experimental")
+        SwitchRow("Hear you directly", "The model listens to your voice instead of reading a transcript. Slightly slower, and needs another 271 MB download.", s.localHearing) { v ->
+          vm.update { it.setLocalHearing(v) }
+        }
+        if (s.localHearing) LocalModelRow(ears) { vm.download("ears") }
       }
     }
     if (s.effectiveProvider != ModelProvider.PROVIDER_LOCAL) {
@@ -443,7 +446,7 @@ fun AboutAppSettings(onBack: () -> Unit) {
     Explanation("OpenAndroidAssistant ${BuildConfig.VERSION_NAME}")
     Explanation("Free software under the GNU Affero General Public License, version 3.")
     Text(
-      "On-device models keep their own licenses, such as the Gemma Terms of Use. Speech recognition uses NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0) and the optional voice uses KittenTTS, both through sherpa-onnx.",
+      "The on-device model is LFM3 Omni by Liquid AI (LFM Open License v1.0), run by llama.cpp. Speech recognition uses NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0) and the optional voice uses KittenTTS, both through sherpa-onnx.",
       style = MaterialTheme.typography.bodyMedium,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),

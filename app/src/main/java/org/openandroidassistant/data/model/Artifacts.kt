@@ -6,8 +6,7 @@ package org.openandroidassistant.data.model
 
 /**
  * A downloadable artifact: the local model, speech recognition, the optional voice. Artifacts live
- * under internal storage `<filesDir>/artifacts/<id>/` (loading model weights over FUSE external
- * storage hangs engine init).
+ * under internal storage `<filesDir>/artifacts/<id>/`.
  */
 enum class ArchiveType {
   NONE,
@@ -43,20 +42,33 @@ data class Artifact(
 )
 
 object Artifacts {
-  /**
-   * Gemma 4 E2B instruction-tuned, LiteRT-LM format. Native audio input and native tool calling.
-   * The shipping LiteRT-LM bundle exposes a 32K context (128K is the base model's
-   * ceiling, not what this on-device build provides). URL pinned to the validated commit.
-   */
-  val LLM =
+  private const val OMNI_FILES =
+    "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72/"
+
+  /** LFM3-Omni 2B by Liquid AI, for llama.cpp: the on-device model. LFM Open License v1.0. */
+  val OMNI =
     Artifact(
-      id = "gemma-4-e2b-it",
-      displayName = "Gemma 4 E2B",
-      url =
-        "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/6e5c4f1e395deb959c494953478fa5cec4b8008f/gemma-4-E2B-it.litertlm",
-      fileName = "gemma-4-E2B-it.litertlm",
-      sizeBytes = 2_588_147_712L,
+      id = "lfm3-omni-2b",
+      displayName = "LFM3 Omni",
+      url = OMNI_FILES + "LFM3-Omni-2B-Q4_0.gguf",
+      fileName = "LFM3-Omni-2B-Q4_0.gguf",
+      sizeBytes = 1_049_617_920L,
+      sha256 = "6d2273a383b92dd7c5db0eb4c8dfeae13e805b485a6621c4b391ae179c2b5f28",
     )
+
+  /** Its audio encoder, for hearing the user directly. */
+  val OMNI_EARS =
+    Artifact(
+      id = "lfm3-omni-2b-ears",
+      displayName = "LFM3 Omni hearing",
+      url = OMNI_FILES + "mmproj-LFM3-Omni-2B-Q4_0.gguf",
+      fileName = "mmproj-LFM3-Omni-2B-Q4_0.gguf",
+      sizeBytes = 270_576_544L,
+      sha256 = "c7341273f1757b33ccd9e6f8b17007eb81307d26c90d8c36c22efb45fd3d82eb",
+    )
+
+  /** Artifact ids of on-device models the app no longer has. */
+  val RETIRED = listOf("gemma-4-e2b-it", "gemma-4-e4b-it", "qwen3.5-0.8b", "qwen3.5-2b", "granite-4.2-3b")
 
   /**
    * Stable, full-precision KittenTTS Nano v0.8 model from sherpa-onnx's official arm64 Android

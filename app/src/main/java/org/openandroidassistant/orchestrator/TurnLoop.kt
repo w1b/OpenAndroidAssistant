@@ -6,6 +6,7 @@ package org.openandroidassistant.orchestrator
 
 import android.util.Log
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -32,6 +33,10 @@ private const val TAG = "TurnLoop"
 private const val PROGRESS_PHRASE_DELAY_MS = 2_500L
 /** Empty messages (no text, no tools) in a row before the app gives up on the turn. */
 private const val MAX_EMPTY_MESSAGES = 2
+/** The same call failing this often in one turn won't work the next time either. */
+private const val MAX_SAME_FAILURES = 3
+/** Messages in one turn, far above what real requests take: stops a model that keeps going in circles. */
+private const val MAX_MESSAGES = 30
 private const val EMPTY_MESSAGE_NUDGE =
   "(Your last message was empty. Reply to the user now; your text is spoken aloud.)"
 internal const val GIVE_UP_PHRASE = "Sorry, I couldn't finish that."
@@ -170,9 +175,12 @@ class TurnLoop(
     var input = ModelInput(toolResults = owed, user = user)
     var emptyMessages = 0
     var waitForReply = false
+    var messages = 0
+    val failures = HashMap<Pair<String, Map<String, Any?>>, Int>()
 
     while (true) {
       trackOwed(input.toolResults)
+      if (++messages > MAX_MESSAGES) return giveUp(host, input.toolResults)
       host.onRunStarted()
       var result = session.run(input, host::onPartialText)
       // Providers occasionally abort a request before any output; one quiet retry fixes most.
@@ -260,9 +268,24 @@ class TurnLoop(
         owedResults = results
         return Outcome.Ended(waitForReply)
       }
+      val stuck =
+        message.toolCalls.any { call ->
+          results.any { it.callId == call.id && failed(it) } && failures.merge(call.name to call.args, 1, Int::plus)!! >= MAX_SAME_FAILURES
+        }
+      if (stuck) return giveUp(host, results)
       input = ModelInput(toolResults = results, user = followUp)
     }
   }
+
+  private fun giveUp(host: TurnHost, owed: List<ToolResult>): Outcome {
+    Log.w(TAG, "giving up: the model is going in circles")
+    host.say(GIVE_UP_PHRASE)
+    owedResults = owed
+    return Outcome.Ended(waitForReply = false)
+  }
+
+  private fun failed(result: ToolResult): Boolean =
+    runCatching { JsonParser.parseString(result.content).asJsonObject["status"].asString }.getOrNull() != "ok"
 
   /** Handle arguments that exist now but didn't when the model wrote this message: guesses. */
   private fun unseenHandles(call: ModelToolCall, seen: Set<String>): List<String> {

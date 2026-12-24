@@ -1,0 +1,1219 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-cache.h b/ggml/src/ggml-vulkan/ggml-vulkan-cache.h
+new file mode 100644
+index 0000000..2855cd4
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-cache.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++// Files that outlive the process, for faster starts: compiled shaders and the driver's pipeline cache. They live in
++// the directory GGML_VK_CACHE_DIR, which has to be emptied when this library or its shaders change. Off without it.
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++inline std::string ggml_vk_cache_path(const std::string & name) {
++    const char * dir = getenv("GGML_VK_CACHE_DIR");
++    return dir != nullptr && *dir ? std::string(dir) + "/" + name : "";
++}
++
++template <typename T>
++std::vector<T> ggml_vk_cache_read(const std::string & path) {
++    std::vector<T> out;
++    if (FILE * f = path.empty() ? nullptr : fopen(path.c_str(), "rb")) {
++        fseek(f, 0, SEEK_END);
++        out.resize(ftell(f) / sizeof(T));
++        rewind(f);
++        if (fread(out.data(), sizeof(T), out.size(), f) != out.size()) {
++            out.clear();
++        }
++        fclose(f);
++    }
++    return out;
++}
++
++// Complete or not at all, also when two threads write the same file.
++inline void ggml_vk_cache_write(const std::string & path, const void * data, size_t size) {
++    if (path.empty()) {
++        return;
++    }
++    const std::string partial = path + "." + std::to_string((size_t) data);
++    if (FILE * f = fopen(partial.c_str(), "wb")) {
++        const bool ok = fwrite(data, 1, size, f) == size;
++        if (fclose(f) != 0 || !ok || rename(partial.c_str(), path.c_str()) != 0) {
++            remove(partial.c_str());
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 9c0d04f..3911101 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -152,6 +152,7 @@ enum vk_mul_mat_path {
+     VK_MUL_MAT_VEC_TRANSPOSED, // one output row: B^T*A as a mat-vec
+     VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
+     VK_MUL_MAT_MAT,            // matmul
++    VK_MUL_MAT_MALI,           // weights repacked for Mali
+ };
+ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+ bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-mali.h b/ggml/src/ggml-vulkan/ggml-vulkan-mali.h
+new file mode 100644
+index 0000000..46a8bce
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-mali.h
+@@ -0,0 +1,241 @@
++#pragma once
++
++// Kernels for Arm Mali GPUs, included by ggml-vulkan.cpp: Q4_0 and Q6_K mat-muls, and attention.
++//
++// Weights are repacked when they are uploaded, in the same number of bytes. Rows are grouped by 64,
++// and a smaller matrix is padded to one group (ggml_backend_vk_buffer_type_get_alloc_size). A group stores
++// one 32-element block column after the other, each as runs of 64 u32, one per row:
++//   Q4_0: 4 runs, the nibbles in their original order but signed
++//   Q6_K: 4 runs with the high 4 bits of elements 0-7, 8-15, 16-23, 24-31, then 2 runs with the low 2 bits of 0-15, 16-31
++// The scales follow after the last group, again 64 rows at a time:
++//   Q4_0: f16 per block column
++//   Q6_K: 2 x i8 per block column (4 rows of the first, then of the second), then f16 per 8 block columns
++// See vulkan-shaders/mali_mul.glsl.
++
++static constexpr int64_t mali_rows = 64;
++
++// A matrix that can be repacked, if it's a weight.
++static bool ggml_vk_mali_can_pack(const vk_device & device, const ggml_tensor * t) {
++    return device->mali && (t->type == GGML_TYPE_Q4_0 || t->type == GGML_TYPE_Q6_K) && t->view_src == nullptr &&
++           t->ne[0] % 256 == 0 && (t->ne[1] % mali_rows == 0 || (t->ne[1] < mali_rows && t->ne[1] % 4 == 0)) &&
++           t->ne[2] == 1 && t->ne[3] == 1;
++}
++
++static bool ggml_vk_mali_is_packed(const vk_device & device, const ggml_tensor * t) {
++    return ggml_vk_mali_can_pack(device, t) && t->buffer != nullptr &&
++           ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++}
++
++static size_t ggml_vk_mali_packed_size(const ggml_tensor * t) {
++    return GGML_PAD(t->ne[1], mali_rows) * t->nb[1];
++}
++
++// Packs block column kb of one row. dst is where that row's data starts in the group's block column.
++static void ggml_vk_mali_pack_block(const block_q4_0 * src, int64_t kb, uint32_t * dst) {
++    uint32_t words[4];
++    memcpy(words, src[kb].qs, sizeof(words));
++    for (int i = 0; i < 4; i++) {
++        dst[i * mali_rows] = words[i] ^ 0x88888888u;
++    }
++}
++
++static void ggml_vk_mali_pack_block(const block_q6_K * src, int64_t kb, uint32_t * dst) {
++    const block_q6_K & b = src[kb / 8];
++    const int half = kb % 8 / 4, quarter = kb % 4;
++    uint32_t low4[8], high2[8];
++    memcpy(low4, b.ql + half * 64 + quarter % 2 * 32, 32);
++    memcpy(high2, b.qh + half * 32, 32);
++    for (int run = 0; run < 2; run++) {
++        uint32_t high[2] = {}, low = 0;
++        for (int i = 0; i < 4; i++) { // 4 elements at a time
++            const uint32_t l = low4[run * 4 + i] >> (quarter / 2 * 4) & 0x0F0F0F0Fu;
++            const uint32_t h = high2[run * 4 + i] >> (quarter * 2) & 0x03030303u;
++            high[i / 2] |= ((h << 2 | (l >> 2 & 0x03030303u)) ^ 0x08080808u) << (i % 2 * 4); // - 32
++            low         |= (l & 0x03030303u) << (i * 2);
++        }
++        dst[(run * 2)     * mali_rows] = high[0];
++        dst[(run * 2 + 1) * mali_rows] = high[1];
++        dst[(4 + run)     * mali_rows] = low;
++    }
++}
++
++// Packs into dst by way of group, because dst is uncached: scattered writes to it would be slow.
++template <typename T>
++static void ggml_vk_mali_pack_group(const T * src, uint8_t * dst, int64_t blocks, int64_t rows, int64_t used_rows, int64_t g, std::vector<uint8_t> & group) {
++    constexpr bool    q4         = std::is_same_v<T, block_q4_0>;
++    constexpr int64_t runs       = q4 ? 4 : 6;
++    const int64_t     src_blocks = q4 ? blocks : blocks / 8;
++    const int64_t     n_rows     = std::min(mali_rows, used_rows - g * mali_rows);
++
++    // sizes of the group's elements, i8 scales and f16 scales
++    const int64_t q_size = blocks * runs * mali_rows * 4;
++    const int64_t s_size = q4 ? 0 : blocks * mali_rows * 2;
++    const int64_t d_size = src_blocks * mali_rows * 2;
++    const int64_t groups = rows / mali_rows;
++    group.assign(q_size + s_size + d_size, 0);
++    uint32_t *    q = (uint32_t *) group.data();
++    int8_t *      s = (int8_t *) (group.data() + q_size);
++    ggml_fp16_t * d = (ggml_fp16_t *) (group.data() + q_size + s_size);
++
++    for (int64_t kb = 0; kb < blocks; kb++) {
++        for (int64_t row = 0; row < n_rows; row++) {
++            const T * r = src + (g * mali_rows + row) * src_blocks;
++            ggml_vk_mali_pack_block(r, kb, q + kb * runs * mali_rows + row);
++            if constexpr (q4) {
++                d[kb * mali_rows + row] = r[kb].d;
++            } else {
++                s[kb * 128 + row / 4 * 8 + row % 4]     = r[kb / 8].scales[kb % 8 * 2];
++                s[kb * 128 + row / 4 * 8 + row % 4 + 4] = r[kb / 8].scales[kb % 8 * 2 + 1];
++                if (kb % 8 == 0) {
++                    // the shaders' activation scale is for weights that are 16 times too large, these are 4 times
++                    d[kb / 8 * mali_rows + row] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(r[kb / 8].d) * 4);
++                }
++            }
++        }
++    }
++    memcpy(dst + g * q_size, q, q_size);
++    memcpy(dst + groups * q_size + g * s_size, s, s_size);
++    memcpy(dst + groups * (q_size + s_size) + g * d_size, d, d_size);
++}
++
++static void ggml_vk_mali_pack(const ggml_tensor * t, const uint8_t * src, uint8_t * dst) {
++    const int64_t rows      = GGML_PAD(t->ne[1], mali_rows);
++    const int64_t blocks    = t->ne[0] / 32;
++    const int64_t groups    = rows / mali_rows;
++    const int64_t n_threads = std::min<int64_t>(4, groups);
++    std::vector<std::thread> threads;
++    for (int64_t i = 0; i < n_threads; i++) {
++        threads.emplace_back([=] {
++            std::vector<uint8_t> group;
++            for (int64_t g = i * groups / n_threads; g < (i + 1) * groups / n_threads; g++) {
++                if (t->type == GGML_TYPE_Q4_0) {
++                    ggml_vk_mali_pack_group((const block_q4_0 *) src, dst, blocks, rows, t->ne[1], g, group);
++                } else {
++                    ggml_vk_mali_pack_group((const block_q6_K *) src, dst, blocks, rows, t->ne[1], g, group);
++                }
++            }
++        });
++    }
++    for (auto & th : threads) {
++        th.join();
++    }
++}
++
++static bool ggml_vk_mali_can_mul_mat(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
++    if (!ggml_vk_mali_is_packed(ctx->device, dst->src[0])) {
++        return false;
++    }
++    const ggml_tensor * src1 = dst->src[1];
++    // nothing else can read the repacked weights
++    GGML_ASSERT(src1->type == GGML_TYPE_F32 && src1->nb[0] == 4 && src1->nb[1] % 16 == 0 && ggml_is_contiguous(dst) &&
++                src1->nb[2] == src1->nb[1] * src1->ne[1] && src1->nb[3] == src1->nb[2] * src1->ne[2] && dst->src[2] == nullptr);
++    return true;
++}
++
++static void ggml_vk_mali_mul_mat(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    vk_device & device = ctx->device;
++    const uint32_t M = GGML_PAD(src0->ne[1], mali_rows), K = src0->ne[0], N = ggml_nrows(src1);
++    const uint32_t blocks = K / 32;
++    const bool     q6     = src0->type == GGML_TYPE_Q6_K;
++    const uint32_t cols   = N == 1 ? 1 : 4;
++    const uint32_t tiles  = CEIL_DIV(N, cols);
++
++    vk_pipeline quantize = device->pipeline_mali_quantize[N > 1];
++    // Splits K so that enough warps read weights at once: with fewer, latency limits the bandwidth.
++    const uint32_t min_warps = N == 1 ? 50 : 200;
++    uint32_t split = 0;
++    while (split < 3 && ((tiles * M / (uint32_t) mali_rows) << split) < min_warps && blocks >> split > 16) {
++        split++;
++    }
++    const bool share = tiles >= 4 && split == 0;
++    vk_pipeline mul = N == 1 ? device->pipeline_mali_mul_vec[q6][split] : device->pipeline_mali_mul_mat[q6][share ? 4 : split];
++    const std::array<uint32_t, 3> elements = { 16 * (share ? CEIL_DIV(tiles, 4) : tiles), M / (uint32_t) mali_rows, 1 };
++
++    const uint64_t y_size = uint64_t(tiles) * blocks * cols * 36;
++    if (ctx->prealloc_size_y < y_size) {
++        ctx->prealloc_size_y = y_size;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++    const vk_subbuffer y { ctx->prealloc_y, 0, y_size };
++
++    // gate and up, or q, k and v, share their activations
++    if (ctx->prealloc_y_last_pipeline_used != quantize.get() || ctx->prealloc_y_last_tensor_used != src1 || ctx->prealloc_y_last_k_padded) {
++        if (ctx->prealloc_y_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        ggml_pipeline_request_descriptor_sets(ctx, quantize, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, quantize, { ggml_vk_tensor_subbuffer(ctx, src1), y },
++                                  vk_mali_push_constants { M, N, K, (uint32_t) (src1->nb[1] / 16) }, { tiles * blocks, 1, 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++        ctx->prealloc_y_last_pipeline_used = quantize.get();
++        ctx->prealloc_y_last_tensor_used   = src1;
++        ctx->prealloc_y_last_k_padded      = false;
++    }
++
++    ggml_pipeline_request_descriptor_sets(ctx, mul, 1);
++    vk_subbuffer weights = ggml_vk_tensor_subbuffer(ctx, src0);
++    weights.size = ggml_vk_mali_packed_size(src0);
++    ggml_vk_dispatch_pipeline(ctx, subctx, mul, { weights, y, ggml_vk_tensor_subbuffer(ctx, dst) },
++                              vk_mali_push_constants { M, N, K, (uint32_t) src0->ne[1] / 4 }, elements);
++    ctx->prealloc_y_need_sync = true;
++}
++
++static bool ggml_vk_mali_can_attend(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
++    const auto strides_ok = [&](const ggml_tensor * t) {
++        return t->nb[0] == ggml_type_size(t->type) && t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0 && t->ne[3] == 1 &&
++               get_misalign_bytes(ctx, t) == 0;
++    };
++    return ctx->device->mali && mask != nullptr && dst->src[4] == nullptr && dst->src[5] == nullptr && dst->src[6] == nullptr &&
++           q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mask->type == GGML_TYPE_F16 &&
++           q->ne[0] == 128 && v->ne[0] == 128 && q->ne[2] == 16 && k->ne[2] == 4 && v->ne[2] == 4 &&
++           mask->ne[1] >= q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 && ggml_is_contiguous(mask) &&
++           get_misalign_bytes(ctx, mask) == 0 && strides_ok(q) && strides_ok(k) && strides_ok(v) && strides_ok(dst) &&
++           ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
++}
++
++static void ggml_vk_mali_attention(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
++    vk_device & device = ctx->device;
++    const uint32_t n     = q->ne[1];
++    const uint32_t cells = k->ne[1];
++    // A partial result takes 2 KB for every token, key/value head and chunk, so long batches go in turns.
++    const uint32_t max_tokens = 64;
++
++    // Few tokens need many chunks to keep the GPU busy.
++    const auto chunk_for = [&](uint32_t tokens) {
++        const uint32_t chunks = std::max(CEIL_DIV(cells, 512u), CEIL_DIV(64u, tokens));
++        return std::max(32u, CEIL_DIV(cells, chunks));
++    };
++    const auto partial_size = [&](uint32_t tokens) {
++        return uint64_t(CEIL_DIV(cells, chunk_for(tokens))) * tokens * 4 * (2 + 4 * 32) * 16;
++    };
++    const uint64_t size = std::max(partial_size(std::min(n, max_tokens)), n > max_tokens && n % max_tokens ? partial_size(n % max_tokens) : 0);
++    if (ctx->prealloc_size_split_k < size) {
++        ctx->prealloc_size_split_k = size;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++    const vk_subbuffer partial { ctx->prealloc_split_k, 0, size };
++
++    for (uint32_t first = 0; first < n; first += max_tokens) {
++        const uint32_t tokens = std::min(n - first, max_tokens);
++        const vk_mali_attention_push_constants pc = {
++            tokens, first, cells, chunk_for(tokens),
++            (uint32_t) q->nb[1] / 16, (uint32_t) q->nb[2] / 16, (uint32_t) k->nb[1] / 16, (uint32_t) k->nb[2] / 16,
++            (uint32_t) v->nb[1] / 16, (uint32_t) v->nb[2] / 16, (uint32_t) dst->nb[2] / 16, (uint32_t) dst->nb[1] / 16,
++            (uint32_t) mask->ne[0], ggml_get_op_params_f32(dst, 0),
++        };
++        if (ctx->prealloc_split_k_need_sync) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        ggml_pipeline_request_descriptor_sets(ctx, device->pipeline_mali_attention, 1);
++        ggml_pipeline_request_descriptor_sets(ctx, device->pipeline_mali_attention_sum, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, device->pipeline_mali_attention,
++            { ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, v),
++              ggml_vk_tensor_subbuffer(ctx, mask), partial }, pc, { tokens * 4, CEIL_DIV(cells, pc.chunk), 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++        ggml_vk_dispatch_pipeline(ctx, subctx, device->pipeline_mali_attention_sum,
++            { partial, ggml_vk_tensor_subbuffer(ctx, dst) }, pc, { tokens * 4, 1, 1 });
++        ctx->prealloc_split_k_need_sync = true;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index b11917a..7ce027a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -1095,6 +1095,30 @@ template <> inline void init_pushconst_fastdiv(vk_op_sum_rows_push_constants &p)
+     init_fastdiv_values(p.ne01,        p.ne0_1mp,  p.ne0_1L);
+ }
+ 
++struct vk_mali_attention_push_constants {
++    uint32_t tokens;
++    uint32_t first_token;
++    uint32_t cells;
++    uint32_t chunk;
++    uint32_t q_token;
++    uint32_t q_head;
++    uint32_t k_cell;
++    uint32_t k_head;
++    uint32_t v_cell;
++    uint32_t v_head;
++    uint32_t dst_token;
++    uint32_t dst_head;
++    uint32_t mask_row;
++    float    scale;
++};
++
++struct vk_mali_push_constants {
++    uint32_t M;
++    uint32_t N;
++    uint32_t K;
++    uint32_t stride;
++};
++
+ struct vk_quantize_q8_1_push_constants {
+     uint32_t ne;
+     uint32_t num_blocks;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
+index b2e5c51..86f373d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
+@@ -1,5 +1,6 @@
+ // This file doesn't use ggml-base, so that it can be built into its own shared library. Errors are returned to the caller.
+ #include "ggml-vulkan-shaderc.h"
++#include "ggml-vulkan-cache.h"
+ 
+ #include <shaderc/shaderc.hpp>
+ #ifdef GGML_VULKAN_VALIDATE
+@@ -129,9 +130,23 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, bo
+ 
+ void ggml_vk_compile_shader_variant(size_t size, const char * data, bool optimize, const char * epilogue, size_t epilogue_size, size_t n_slots,
+                                     void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
++    std::string key(data, size);
++    key.append(epilogue_size ? epilogue : "", epilogue_size).append(std::to_string(n_slots)).append(optimize ? "o" : "");
++    uint64_t hash = 14695981039346656037ull; // FNV-1a
++    for (const unsigned char c : key) {
++        hash = (hash ^ c) * 1099511628211ull;
++    }
++    const std::string path = ggml_vk_cache_path(std::to_string(hash) + "-" + std::to_string(key.size()) + ".spv");
++    const auto cached = ggml_vk_cache_read<uint32_t>(path);
++    if (!cached.empty()) {
++        receive(user, cached.data(), cached.size(), nullptr);
++        return;
++    }
++
+     std::string error;
+     auto result = compile_variant(size, data, optimize, error, epilogue, epilogue_size, n_slots);
+     if (error.empty()) {
++        ggml_vk_cache_write(path, result.cbegin(), (result.cend() - result.cbegin()) * sizeof(uint32_t));
+         receive(user, result.cbegin(), result.cend() - result.cbegin(), nullptr);
+     } else {
+         receive(user, nullptr, 0, error.c_str());
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 3a4df11..376edea 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -981,6 +981,17 @@ struct vk_device_struct {
+     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
+     vk_pipeline pipeline_quantize_q8_1_x4;
+     vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
++
++    // kept in a file, see ggml-vulkan-cache.h
++    vk::PipelineCache pipeline_cache;
++    size_t pipeline_cache_size {};
++    std::mutex pipeline_cache_mutex;
++
++    bool mali; // the kernels of ggml-vulkan-mali.h, including repacked Q4_0 and Q6_K weights
++    vk_pipeline pipeline_mali_quantize[2]; // one column, four columns
++    vk_pipeline pipeline_mali_mul_vec[2][4];  // Q4_0, Q6_K; K split between 1, 2, 4, 8 warps
++    vk_pipeline pipeline_mali_mul_mat[2][5];  // Q4_0, Q6_K; K split between 1, 2, 4, 8 warps, or 4 warps with their own columns
++    vk_pipeline pipeline_mali_attention, pipeline_mali_attention_sum;
+     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
+     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
+     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
+@@ -1127,6 +1138,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+     vk_pipeline pipeline_cumsum_multipass2_f32;
+     vk_pipeline pipeline_argmax_f32;
++    vk_pipeline pipeline_mali_argmax;
+     vk_pipeline pipeline_count_equal_i32;
+     vk_pipeline pipeline_dsv4_hc_comb_f32;
+     vk_pipeline pipeline_dsv4_hc_pre_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 6a41b8a..875914d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5,6 +5,7 @@
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
++#include "ggml-vulkan-cache.h"
+ 
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+@@ -862,13 +863,32 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+     }
+ #endif
+ 
++    const std::string cache_path = ggml_vk_cache_path("pipelines");
++    if (!cache_path.empty()) {
++        std::lock_guard<std::mutex> guard(device->pipeline_cache_mutex);
++        if (!device->pipeline_cache) {
++            const auto data = ggml_vk_cache_read<uint8_t>(cache_path); // the driver ignores what it didn't write
++            device->pipeline_cache = device->device.createPipelineCache({ {}, data.size(), data.data() });
++            device->pipeline_cache_size = data.size();
++        }
++    }
++
+     try {
+-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
++        pipeline->pipeline = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info).value;
+     } catch (const vk::SystemError& e) {
+         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
+         throw;
+     }
+ 
++    if (device->pipeline_cache) {
++        std::lock_guard<std::mutex> guard(device->pipeline_cache_mutex);
++        const auto data = device->device.getPipelineCacheData(device->pipeline_cache);
++        if (data.size() != device->pipeline_cache_size) {
++            ggml_vk_cache_write(cache_path, data.data(), data.size());
++            device->pipeline_cache_size = data.size();
++        }
++    }
++
+     if (vk_instance.debug_utils_support) {
+         vk::DebugUtilsObjectNameInfoEXT duoni;
+         duoni.objectType = vk::ObjectType::ePipeline;
+@@ -4834,6 +4854,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
++    if (device->mali) {
++        ggml_vk_create_pipeline(device, device->pipeline_mali_argmax, "mali_argmax", mali_argmax_len, mali_argmax_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
++    }
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_short_f32, "sum_rows_short_f32", sum_rows_short_f32_len, sum_rows_short_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {256, 1, 1}, { 256 }, 1, true);
+@@ -4841,6 +4864,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32, "cross_entropy_loss_back_f32", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32_wg512, "cross_entropy_loss_back_f32_wg512", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
++    if (device->mali) {
++        const uint32_t pc = sizeof(vk_mali_push_constants);
++        ggml_vk_create_pipeline(device, device->pipeline_mali_quantize[0], "mali_quantize_1", mali_quantize_1_len, mali_quantize_1_data, "main", 2, pc, {16, 1, 1}, {}, 1, true, true, 16);
++        ggml_vk_create_pipeline(device, device->pipeline_mali_quantize[1], "mali_quantize_4", mali_quantize_4_len, mali_quantize_4_data, "main", 2, pc, {16, 1, 1}, {}, 1, true, true, 16);
++        const auto create_mul = [&](int q6, const char * vec_name, size_t vec_len, const char * vec, const char * mat_name, size_t mat_len, const char * mat) {
++            for (uint32_t i = 0; i < 4; i++) {
++                ggml_vk_create_pipeline(device, device->pipeline_mali_mul_vec[q6][i], vec_name, vec_len, vec, "main", 3, pc, {16, 1, 1}, {1u << i}, 1, true, true, 16);
++            }
++            for (uint32_t i = 0; i < 5; i++) {
++                ggml_vk_create_pipeline(device, device->pipeline_mali_mul_mat[q6][i], mat_name, mat_len, mat, "main", 3, pc, {16, 1, 1}, {i < 4 ? 1u << i : 4u, i > 0 && i < 4}, 1, true, true, 16);
++            }
++        };
++        ggml_vk_create_pipeline(device, device->pipeline_mali_attention, "mali_attention", mali_attention_len, mali_attention_data, "main", 5, sizeof(vk_mali_attention_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
++        ggml_vk_create_pipeline(device, device->pipeline_mali_attention_sum, "mali_attention_sum", mali_attention_sum_len, mali_attention_sum_data, "main", 2, sizeof(vk_mali_attention_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
++        create_mul(0, "mali_mul_vec_q4_0", mali_mul_vec_q4_0_len, mali_mul_vec_q4_0_data, "mali_mul_mat_q4_0", mali_mul_mat_q4_0_len, mali_mul_mat_q4_0_data);
++        create_mul(1, "mali_mul_vec_q6_K", mali_mul_vec_q6_K_len, mali_mul_vec_q6_K_data, "mali_mul_mat_q6_K", mali_mul_mat_q6_K_len, mali_mul_mat_q6_K_data);
++    }
++
+     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F32],     "mul_mat_small_k_f32",     mul_mat_small_k_f32_len,     mul_mat_small_k_f32_data,     "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F16],     "mul_mat_small_k_f16",     mul_mat_small_k_f16_len,     mul_mat_small_k_f16_data,     "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_BF16],    "mul_mat_small_k_bf16",    mul_mat_small_k_bf16_len,    mul_mat_small_k_bf16_data,    "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+@@ -5671,6 +5712,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->physical_device.getProperties2(&props2);
+         device->properties = props2.properties;
+         device->vendor_id = device->properties.vendorID;
++        if (device->vendor_id == VK_VENDOR_ID_ARM) {
++            device->coopmat_support = false; // several times slower than the integer dot product paths on Mali-G715
++        }
+         device->driver_id = driver_props.driverID;
+         // Qualcomm's proprietary driver miscompiles unpack8()/pack32() on 8-bit vectors, see types.glsl
+         const char * avoid_8bit = getenv("GGML_VK_AVOID_8BIT_VECTORS");
+@@ -6609,6 +6653,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+             std::max(4u, (uint32_t)device->properties.limits.minStorageBufferOffsetAlignment);
+ 
+         device->mmvq_mode = 0;
++        device->mali = device->vendor_id == VK_VENDOR_ID_ARM && device->integer_dot_product && device->fp16 &&
++                              device->subgroup_size == 16 && device->subgroup_size_control && getenv("GGML_VK_DISABLE_MALI") == nullptr;
++
+         if (getenv("GGML_VK_DISABLE_MMVQ")) {
+             device->mmvq_mode = -1;
+         } else if (getenv("GGML_VK_FORCE_MMVQ")) {
+@@ -8407,6 +8454,8 @@ static ggml_type ggml_vk_mul_mat_b_type(
+ static void ggml_vk_mul_mat_scale(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst,
+                                  const vk_subbuffer & activations = {}, uint32_t activation_stride = 0);
+ 
++#include "ggml-vulkan-mali.h"
++
+ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool split_m) {
+     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+@@ -9768,6 +9817,9 @@ static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor
+ }
+ 
+ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
++    if (ggml_vk_mali_can_mul_mat(ctx, dst)) {
++        return VK_MUL_MAT_MALI;
++    }
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+     const vk::PhysicalDeviceLimits & limits = ctx->device->properties.limits;
+@@ -9897,6 +9949,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+         case VK_MUL_MAT_MAT:
+             folded = ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
+             break;
++        case VK_MUL_MAT_MALI:
++            ggml_vk_mali_mul_mat(ctx, subctx, src0, src1, dst);
++            break;
+     }
+ 
+     // bf16 dst: the mat-vec routes fold the weight scale in-shader,
+@@ -11278,6 +11333,11 @@ static vk_fa_fp8_sel ggml_vk_fa_fp8_select(ggml_backend_vk_context * ctx, const
+ }
+ 
+ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
++    if (ggml_vk_mali_can_attend(ctx, dst)) {
++        ggml_vk_mali_attention(ctx, subctx, dst);
++        return;
++    }
++
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+     std::cerr << "), (" << v << ", name=" << v->name << ", type=" << v->type << ", ne0=" << v->ne[0] << ", ne1=" << v->ne[1] << ", ne2=" << v->ne[2] << ", ne3=" << v->ne[3] << ", nb0=" << v->nb[0] << ", nb1=" << v->nb[1] << ", nb2=" << v->nb[2] << ", nb3=" << v->nb[3];
+@@ -12916,6 +12976,9 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
+         return nullptr;
+     case GGML_OP_ARGMAX:
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
++            if (ctx->device->mali && src0->ne[0] % 4 == 0 && src0->ne[0] >= 1024 && ggml_nrows(src0) <= 512) {
++                return ctx->device->pipeline_mali_argmax;
++            }
+             return ctx->device->pipeline_argmax_f32;
+         }
+         return nullptr;
+@@ -17243,6 +17306,14 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
+         return;
+     }
+ 
++    if (ggml_vk_mali_is_packed(buf_ctx->device.lock(), tensor)) {
++        GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "repacked weights are set whole");
++        // Mali's device memory is always mapped
++        GGML_ASSERT(buf->ptr != nullptr);
++        ggml_vk_mali_pack(tensor, (const uint8_t *) data, (uint8_t *) buf->ptr + vk_tensor_offset(tensor));
++        return;
++    }
++
+     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+ }
+ 
+@@ -17399,9 +17470,11 @@ size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft)
+ }
+ 
+ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
++    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
++    if (ggml_vk_mali_can_pack(ctx->device, tensor)) {
++        return ggml_vk_mali_packed_size(tensor);
++    }
+     return ggml_nbytes(tensor);
+-
+-    UNUSED(buft);
+ }
+ 
+ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
+@@ -17508,6 +17581,8 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+     GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
+ 
++    GGML_ASSERT(!ggml_vk_mali_is_packed(ctx->device, tensor) && "repacked weights need LLAMA_LOAD_MODE_MMAP");
++
+     if (size == 0) {
+         return;
+     }
+@@ -17968,7 +18043,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+         const ggml_tensor *mul = cgraph->nodes[node_idx];
+         const ggml_tensor *add = cgraph->nodes[node_idx + 1];
+ 
+-        if (!mm_add_ok(mul, add)) {
++        if (!mm_add_ok(mul, add) || ggml_vk_mali_is_packed(ctx->device, mul->src[0])) {
+             return false;
+         }
+         if (ops.size() == 3) {
+@@ -21348,6 +21423,7 @@ vk_device_struct::~vk_device_struct() {
+     VK_LOG_DEBUG("destroy device " << name);
+ 
+     device.destroyFence(fence);
++    device.destroyPipelineCache(pipeline_cache);
+ 
+     ggml_vk_destroy_buffer(sync_staging);
+     ggml_vk_destroy_buffer(iq_grid_buf);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_argmax.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mali_argmax.comp
+new file mode 100644
+index 0000000..b866ffb
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_argmax.comp
+@@ -0,0 +1,46 @@
++#version 450
++// The index of the largest of KX values, for one row at a time.
++#extension GL_GOOGLE_include_directive : enable
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#include "generic_head.glsl"
++
++#define WARPS 32
++layout(local_size_x = 16, local_size_y = WARPS) in;
++
++layout(binding = 0) readonly buffer A { vec4 a[]; };
++layout(binding = 1) writeonly buffer D { int d[]; };
++
++shared vec2 best[WARPS]; // value, index
++
++void main() {
++    const uint row = gl_WorkGroupID.x;
++    const uint warp = gl_LocalInvocationID.y;
++    const uint n = p.KX / 4;
++    vec4 value = vec4(-3.402823466e+38);
++    uvec4 at = uvec4(0);
++    // every warp reads neighbouring vec4s
++    for (uint i = warp * 16 + gl_LocalInvocationID.x; i < n; i += 16 * WARPS) {
++        const vec4 x = a[row * n + i];
++        const bvec4 more = greaterThan(x, value);
++        value = mix(value, x, more);
++        at = mix(at, uvec4(i), more);
++    }
++    const float top = max(max(value.x, value.y), max(value.z, value.w));
++    const uint index = value.x == top ? at.x * 4 : value.y == top ? at.y * 4 + 1 : value.z == top ? at.z * 4 + 2 : at.w * 4 + 3;
++    const float warp_top = subgroupMax(top);
++    const uint warp_index = subgroupMin(top == warp_top ? index : 0xFFFFFFFFu);
++    if (gl_LocalInvocationID.x == 0) {
++        best[warp] = vec2(warp_top, uintBitsToFloat(warp_index));
++    }
++    barrier();
++    if (gl_LocalInvocationIndex == 0) {
++        vec2 b = best[0];
++        for (uint i = 1; i < WARPS; i++) {
++            if (best[i].x > b.x || (best[i].x == b.x && floatBitsToUint(best[i].y) < floatBitsToUint(b.y))) {
++                b = best[i];
++            }
++        }
++        d[row] = int(floatBitsToUint(b.y));
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention.comp
+new file mode 100644
+index 0000000..ac8d3c4
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention.comp
+@@ -0,0 +1,88 @@
++#version 450
++// The weighted values of one chunk of cells for one token and key/value head, 4 query heads at once:
++// two warps with 2 heads each, which is what fits in the registers.
++#extension GL_GOOGLE_include_directive : enable
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#include "mali_attention.glsl"
++
++layout(local_size_x = 16, local_size_y = 2) in;
++
++layout(binding = 0) readonly buffer Q { vec4 q[]; };
++layout(binding = 1) readonly buffer K { uvec4 k[]; };
++layout(binding = 2) readonly buffer V { uvec4 v[]; };
++layout(binding = 3) readonly buffer M { float16_t mask[]; };
++layout(binding = 4) writeonly buffer P { vec4 partial[]; };
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x;
++    const uint tile = gl_WorkGroupID.x;
++    const uint token = p.first_token + tile / 4;
++    const uint head = tile % 4;
++    const uint pair = gl_LocalInvocationID.y;
++
++    uvec4 query[2]; // f16
++    [[unroll]] for (uint i = 0; i < 2; i++) {
++        const uint at = token * p.q_token + (head * 4 + pair * 2 + i) * p.q_head + lane * 2;
++        const vec4 a = q[at], c = q[at + 1];
++        query[i] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(c.xy), packHalf2x16(c.zw));
++    }
++
++    // Weights are exp(score - base). The base is the first cell's score: f32 has room for scores far above it,
++    // and it only moves in the rare case that isn't enough.
++    vec2 base = vec2(-1e30);
++    vec2 sum = vec2(0);
++    vec4 o0[2], o1[2];
++    [[unroll]] for (uint i = 0; i < 2; i++) {
++        o0[i] = vec4(0);
++        o1[i] = vec4(0);
++    }
++
++    const uint end = min((gl_WorkGroupID.y + 1) * p.chunk, p.cells);
++    for (uint cell = gl_WorkGroupID.y * p.chunk; cell < end; cell++) {
++        const float m = float(mask[token * p.mask_row + cell]);
++        if (m < -1e4) {
++            continue;
++        }
++        const uvec4 key = k[cell * p.k_cell + head * p.k_head + lane];
++        vec2 part;
++        [[unroll]] for (uint i = 0; i < 2; i++) {
++            f16vec2 s = unpackFloat2x16(query[i].x) * unpackFloat2x16(key.x);
++            s = fma(unpackFloat2x16(query[i].y), unpackFloat2x16(key.y), s);
++            s = fma(unpackFloat2x16(query[i].z), unpackFloat2x16(key.z), s);
++            s = fma(unpackFloat2x16(query[i].w), unpackFloat2x16(key.w), s);
++            part[i] = float(s.x + s.y);
++        }
++        const vec2 score = subgroupAdd(part) * p.scale + m;
++
++        if (any(greaterThan(score, base + 40.0))) {
++            const vec2 higher = max(score, base);
++            const vec2 f = exp(base - higher);
++            sum *= f;
++            [[unroll]] for (uint i = 0; i < 2; i++) {
++                o0[i] *= f[i];
++                o1[i] *= f[i];
++            }
++            base = higher;
++        }
++        const vec2 w = exp(score - base);
++        sum += w;
++        const uvec4 value = v[cell * p.v_cell + head * p.v_head + lane];
++        const vec4 v0 = vec4(unpackHalf2x16(value.x), unpackHalf2x16(value.y));
++        const vec4 v1 = vec4(unpackHalf2x16(value.z), unpackHalf2x16(value.w));
++        [[unroll]] for (uint i = 0; i < 2; i++) {
++            o0[i] = fma(vec4(w[i]), v0, o0[i]);
++            o1[i] = fma(vec4(w[i]), v1, o1[i]);
++        }
++    }
++
++    const uint at = (gl_WorkGroupID.y * p.tokens * 4 + tile) * PARTIAL;
++    if (lane == 0) {
++        partial[at + pair] = vec4(base, sum);
++    }
++    [[unroll]] for (uint i = 0; i < 2; i++) {
++        partial[at + 2 + (pair * 2 + i) * 32 + lane * 2] = o0[i];
++        partial[at + 2 + (pair * 2 + i) * 32 + lane * 2 + 1] = o1[i];
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention.glsl
+new file mode 100644
+index 0000000..a6d3c79
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention.glsl
+@@ -0,0 +1,23 @@
++// Attention for Mali (ggml-vulkan-mali.h): f16 keys and values of 128 elements, 4 query heads per key/value head.
++// The 16 invocations of a warp hold 8 elements each, so a warp loads a whole key or value with one contiguous load.
++#extension GL_EXT_control_flow_attributes : enable
++
++layout(push_constant) uniform parameter {
++    uint tokens;      // queries in this dispatch, first_token is the first
++    uint first_token;
++    uint cells;       // keys and values
++    uint chunk;       // cells per partial result
++    uint q_token;     // strides, all in 16 bytes
++    uint q_head;
++    uint k_cell;
++    uint k_head;
++    uint v_cell;
++    uint v_head;
++    uint dst_token;
++    uint dst_head;
++    uint mask_row;    // in f16
++    float scale;
++} p;
++
++// A partial result: exponent bases and weight sums of query heads 0-1 and 2-3, then 4 x 128 weighted values.
++const uint PARTIAL = 2 + 4 * 32;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention_sum.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention_sum.comp
+new file mode 100644
+index 0000000..1cb7e88
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_attention_sum.comp
+@@ -0,0 +1,46 @@
++#version 450
++// Combines the partial results of mali_attention.comp.
++#extension GL_GOOGLE_include_directive : enable
++#include "mali_attention.glsl"
++
++layout(local_size_x = 16) in;
++
++layout(binding = 0) readonly buffer P { vec4 partial[]; };
++layout(binding = 1) writeonly buffer D { vec4 d[]; };
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x;
++    const uint tile = gl_WorkGroupID.x;
++    const uint token = p.first_token + tile / 4;
++    const uint head = tile % 4;
++    const uint chunks = (p.cells + p.chunk - 1) / p.chunk;
++    const uint stride = p.tokens * 4 * PARTIAL;
++
++    vec4 base = vec4(-1e30);
++    for (uint c = 0; c < chunks; c++) {
++        const uint at = c * stride + tile * PARTIAL;
++        base = max(base, vec4(partial[at].xy, partial[at + 1].xy));
++    }
++    vec4 sum = vec4(0);
++    vec4 o0[4], o1[4];
++    [[unroll]] for (uint i = 0; i < 4; i++) {
++        o0[i] = vec4(0);
++        o1[i] = vec4(0);
++    }
++    for (uint c = 0; c < chunks; c++) {
++        const uint at = c * stride + tile * PARTIAL;
++        const vec4 a = partial[at], b = partial[at + 1];
++        const vec4 f = exp(vec4(a.xy, b.xy) - base);
++        sum += vec4(a.zw, b.zw) * f;
++        [[unroll]] for (uint i = 0; i < 4; i++) {
++            o0[i] += partial[at + 2 + i * 32 + lane * 2] * f[i];
++            o1[i] += partial[at + 2 + i * 32 + lane * 2 + 1] * f[i];
++        }
++    }
++    const vec4 n = 1.0 / max(sum, vec4(1e-37));
++    [[unroll]] for (uint i = 0; i < 4; i++) {
++        const uint at = token * p.dst_token + (head * 4 + i) * p.dst_head + lane * 2;
++        d[at] = o0[i] * n[i];
++        d[at + 1] = o1[i] * n[i];
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul.glsl
+new file mode 100644
+index 0000000..a1c9f1f
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul.glsl
+@@ -0,0 +1,67 @@
++// Weights repacked for Mali (ggml-vulkan-mali.h): 64 rows are interleaved, so the 16 invocations of a warp load
++// neighbouring vec4s, 4 rows each. Mali has no local memory: shared arrays are ordinary cached memory, so nothing
++// is staged through them.
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_integer_dot_product : require
++
++layout(constant_id = 0) const uint WARPS = 1;
++layout(local_size_x = 16, local_size_y_id = 0, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer A { uvec4 a[]; };
++layout(binding = 0) readonly buffer AD { f16vec4 a_d[]; };
++#ifdef Q6_K
++layout(binding = 0) readonly buffer AS { uvec2 a_scale[]; };
++#endif
++layout(binding = 1) readonly buffer B { ivec4 b[]; };
++layout(binding = 2) writeonly buffer D { vec4 d[]; };
++
++layout(push_constant) uniform parameter {
++    uint M;
++    uint N;
++    uint K;
++    uint stride; // of d, in vec4
++} p;
++
++ivec4 dot4(uvec4 v, int y) {
++    return ivec4(dotPacked4x8EXT(int(v.x), y), dotPacked4x8EXT(int(v.y), y),
++                 dotPacked4x8EXT(int(v.z), y), dotPacked4x8EXT(int(v.w), y));
++}
++
++// A block column (32 elements) has RUNS scales, each for STEPS steps of 4 elements. WORD() is where a step's
++// activations are and ELEMENTS() its weights as int8: 16 * q for Q4_0, 4 * q for Q6_K.
++#ifdef Q6_K
++#define RUNS 2
++#define STEPS 4
++#define COLUMN 96
++#define WORD(run, i) ((i) * 2 + (run))
++#define LOAD_RUN(col, run) \
++    const uvec4 q0 = a[(col) * COLUMN + (run) * 32 + lane]; \
++    const uvec4 q1 = a[(col) * COLUMN + (run) * 32 + 16 + lane]; \
++    const uvec4 low = a[(col) * COLUMN + 64 + (run) * 16 + lane];
++#define ELEMENTS(i) \
++    (((((i) < 2 ? q0 : q1) << (((i) & 1) == 0 ? 4 : 0)) & 0xF0F0F0F0u) | \
++     (((i) == 0 ? low << 2 : low >> (2 * (i) - 2)) & 0x0C0C0C0Cu))
++
++vec4 weight_scale(uint a0, uint kb, uint run, uint lane) {
++    const uint blocks = p.M * p.K / 32;
++    const int s = int(a_scale[blocks * 3 + (a0 + kb) * 16 + lane][run]);
++    const vec4 d = vec4(a_d[blocks * 13 / 4 + (a0 + kb) / 8 * 16 + lane]);
++    return vec4(s << 24 >> 24, s << 16 >> 24, s << 8 >> 24, s >> 24) * d;
++}
++#else
++#define RUNS 1
++#define STEPS 8
++#define COLUMN 64
++#define WORD(run, i) (i)
++#define LOAD_RUN(col, run) \
++    const uvec4 q[4] = { a[(col) * COLUMN + lane], a[(col) * COLUMN + 16 + lane], \
++                         a[(col) * COLUMN + 32 + lane], a[(col) * COLUMN + 48 + lane] };
++#define ELEMENTS(i) ((q[(i) >> 1] << (((i) & 1) == 0 ? 4 : 0)) & 0xF0F0F0F0u)
++
++vec4 weight_scale(uint a0, uint kb, uint run, uint lane) {
++    return vec4(a_d[p.M * p.K / 16 + (a0 + kb) * 16 + lane]);
++}
++#endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul_mat.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul_mat.comp
+new file mode 100644
+index 0000000..c10883d
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul_mat.comp
+@@ -0,0 +1,78 @@
++#version 450
++// Repacked weights x 4 interleaved columns per warp. The warps of a workgroup either take different columns and share
++// their weights through the L1 cache or, when there's too little work to fill the GPU, split K between them.
++#extension GL_GOOGLE_include_directive : enable
++#include "mali_mul.glsl"
++
++layout(binding = 1) readonly buffer BS { vec4 b_scale[]; };
++
++layout(constant_id = 1) const bool SPLIT_K = false;
++
++shared vec4 part[SPLIT_K ? WARPS * 64 : 1];
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x;
++    const uint KB = p.K / 32;
++    const uint group = gl_WorkGroupID.y;
++    const uint tiles = (p.N + 3) / 4;
++    const uint warp = gl_LocalInvocationID.y;
++    const uint tile = SPLIT_K ? gl_WorkGroupID.x : gl_WorkGroupID.x * WARPS + warp;
++    if (tile >= tiles) {
++        return;
++    }
++    const uint a0 = group * KB;
++    const uint b0 = tile * KB;
++    const uint b_scale0 = tiles * KB * 8 + b0;
++
++    vec4 s0 = vec4(0), s1 = vec4(0), s2 = vec4(0), s3 = vec4(0);
++    const uint begin = SPLIT_K ? warp * KB / WARPS : 0;
++    const uint end = SPLIT_K ? (warp + 1) * KB / WARPS : KB;
++    for (uint kb = begin; kb < end; kb++) {
++        const vec4 sb = b_scale[b_scale0 + kb];
++        [[unroll]] for (uint run = 0; run < RUNS; run++) {
++            ivec4 c0 = ivec4(0), c1 = ivec4(0), c2 = ivec4(0), c3 = ivec4(0);
++            LOAD_RUN(a0 + kb, run)
++            [[unroll]] for (uint i = 0; i < STEPS; i++) {
++                const uvec4 v = ELEMENTS(i);
++                const ivec4 y = b[(b0 + kb) * 8 + WORD(run, i)];
++                c0 += dot4(v, y.x);
++                c1 += dot4(v, y.y);
++                c2 += dot4(v, y.z);
++                c3 += dot4(v, y.w);
++            }
++            const vec4 sa = weight_scale(a0, kb, run, lane);
++            s0 += vec4(c0) * (sa * sb.x);
++            s1 += vec4(c1) * (sa * sb.y);
++            s2 += vec4(c2) * (sa * sb.z);
++            s3 += vec4(c3) * (sa * sb.w);
++        }
++    }
++
++    if (SPLIT_K) {
++        const uint at = warp * 64 + lane * 4;
++        part[at] = s0;
++        part[at + 1] = s1;
++        part[at + 2] = s2;
++        part[at + 3] = s3;
++        barrier();
++        if (warp > 0) {
++            return;
++        }
++        [[unroll]] for (uint i = 1; i < WARPS; i++) {
++            s0 += part[i * 64 + lane * 4];
++            s1 += part[i * 64 + lane * 4 + 1];
++            s2 += part[i * 64 + lane * 4 + 2];
++            s3 += part[i * 64 + lane * 4 + 3];
++        }
++    }
++
++    const uint o = group * 16 + lane;
++    const uint n = tile * 4;
++    if (o >= p.stride) {
++        return; // padding
++    }
++    d[n * p.stride + o] = s0;
++    if (n + 1 < p.N) d[(n + 1) * p.stride + o] = s1;
++    if (n + 2 < p.N) d[(n + 2) * p.stride + o] = s2;
++    if (n + 3 < p.N) d[(n + 3) * p.stride + o] = s3;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul_vec.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul_vec.comp
+new file mode 100644
+index 0000000..3d6b558
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_mul_vec.comp
+@@ -0,0 +1,45 @@
++#version 450
++// Repacked weights x one column. WARPS warps split K between them: with few rows, a single warp per row group
++// keeps too few loads in flight to use the memory bandwidth.
++#extension GL_GOOGLE_include_directive : enable
++#include "mali_mul.glsl"
++
++layout(binding = 1) readonly buffer BS { float b_scale[]; };
++
++shared vec4 part[WARPS * 16];
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x;
++    const uint warp = gl_LocalInvocationID.y;
++    const uint KB = p.K / 32;
++    const uint group = gl_WorkGroupID.y;
++    const uint a0 = group * KB;
++
++    vec4 s = vec4(0);
++    const uint end = (warp + 1) * KB / WARPS;
++    for (uint kb = warp * KB / WARPS; kb < end; kb++) {
++        const ivec4 y[2] = { b[kb * 2], b[kb * 2 + 1] };
++        [[unroll]] for (uint run = 0; run < RUNS; run++) {
++            ivec4 c = ivec4(0);
++            LOAD_RUN(a0 + kb, run)
++            [[unroll]] for (uint i = 0; i < STEPS; i++) {
++                const uint word = WORD(run, i);
++                c += dot4(ELEMENTS(i), y[word & 1][word >> 1]);
++            }
++            s += vec4(c) * (weight_scale(a0, kb, run, lane) * b_scale[KB * 8 + kb]);
++        }
++    }
++
++    if (WARPS > 1) {
++        part[warp * 16 + lane] = s;
++        barrier();
++        if (warp > 0) {
++            return;
++        }
++        [[unroll]] for (uint i = 1; i < WARPS; i++) {
++            s += part[i * 16 + lane];
++        }
++    }
++    const uint o = group * 16 + lane;
++    if (o < p.stride) d[o] = s;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mali_quantize.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mali_quantize.comp
+new file mode 100644
+index 0000000..d82c95f
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mali_quantize.comp
+@@ -0,0 +1,74 @@
++#version 450
++// Quantizes activations for mali_mul_mat.comp / mali_mul_vec.comp: 32-element blocks of int8 with an f32 scale.
++// COLS columns are interleaved word by word, so one ivec4 holds the same 4 elements of 4 columns (COLS == 4)
++// or 16 consecutive elements (COLS == 1). One invocation writes one block column.
++#extension GL_EXT_control_flow_attributes : enable
++
++layout(local_size_x = 16) in;
++
++layout(binding = 0) readonly buffer X { vec4 x[]; };
++layout(binding = 1) writeonly buffer Q { ivec4 q[]; };
++#if COLS == 4
++layout(binding = 1) writeonly buffer S { vec4 scale[]; };
++#else
++layout(binding = 1) writeonly buffer S { float scale[]; };
++#endif
++
++layout(push_constant) uniform parameter {
++    uint M;
++    uint N;
++    uint K;
++    uint stride; // of x, in vec4
++} p;
++
++int pack(vec4 v) {
++    const ivec4 i = ivec4(round(v)) & 0xFF;
++    return i.x | (i.y << 8) | (i.z << 16) | (i.w << 24);
++}
++
++void main() {
++    const uint KB = p.K / 32;
++    const uint tiles = (p.N + COLS - 1) / COLS;
++    const uint id = gl_GlobalInvocationID.x;
++    if (id >= KB * tiles) {
++        return;
++    }
++    const uint kb = id % KB;
++    const uint col0 = id / KB * COLS;
++
++    ivec4 o[2 * COLS];
++    vec4 d = vec4(0);
++    [[unroll]] for (uint i = 0; i < 2 * COLS; i++) {
++        o[i] = ivec4(0);
++    }
++    [[unroll]] for (uint c = 0; c < COLS; c++) {
++        if (col0 + c < p.N) {
++            const uint base = (col0 + c) * p.stride + kb * 8;
++            vec4 v[8];
++            vec4 m = vec4(0);
++            [[unroll]] for (uint i = 0; i < 8; i++) {
++                v[i] = x[base + i];
++                m = max(m, abs(v[i]));
++            }
++            const float amax = max(max(m.x, m.y), max(m.z, m.w));
++            const float inv = amax > 0 ? 127.0 / amax : 0.0;
++            // the weights' nibbles are used in the high half of a byte: 16 times too large
++            d[c] = amax / (127.0 * 16.0);
++            [[unroll]] for (uint i = 0; i < 8; i++) {
++#if COLS == 4
++                o[(i & 3) * 2 + (i >> 2)][c] = pack(v[i] * inv);
++#else
++                o[i >> 2][i & 3] = pack(v[i] * inv);
++#endif
++            }
++        }
++    }
++    [[unroll]] for (uint i = 0; i < 2 * COLS; i++) {
++        q[id * 2 * COLS + i] = o[i];
++    }
++#if COLS == 4
++    scale[tiles * KB * 8 + id] = d;
++#else
++    scale[KB * 8 + id] = d.x;
++#endif
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 510fd94..b30a02f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -775,6 +775,16 @@ void process_shaders() {
+     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
+     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
+ 
++    string_to_spv("mali_quantize_1", "mali_quantize.comp", {{"COLS", "1"}});
++    string_to_spv("mali_quantize_4", "mali_quantize.comp", {{"COLS", "4"}});
++    string_to_spv("mali_mul_vec_q4_0", "mali_mul_vec.comp", {});
++    string_to_spv("mali_mul_vec_q6_K", "mali_mul_vec.comp", {{"Q6_K", "1"}});
++    string_to_spv("mali_mul_mat_q4_0", "mali_mul_mat.comp", {});
++    string_to_spv("mali_mul_mat_q6_K", "mali_mul_mat.comp", {{"Q6_K", "1"}});
++    string_to_spv("mali_attention", "mali_attention.comp", {});
++    string_to_spv("mali_attention_sum", "mali_attention_sum.comp", {});
++    string_to_spv("mali_argmax", "mali_argmax.comp", {});
++
+     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
+     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
+ 
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index d770d24..22d9f03 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -4955,7 +4955,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
+     };
+ 
+     mtmd_models res;
+-    if (loader.has_vision) {
++    if (loader.has_vision && !params.audio_input_only) {
+         res.v = load(MTMD_MODALITY_VISION);
+     }
+ 
+@@ -4966,7 +4966,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
+         res.a = load(MTMD_MODALITY_AUDIO);
+     }
+ 
+-    if (loader.has_gen_audio) {
++    if (loader.has_gen_audio && !params.audio_input_only) {
+         res.gen_a = load(MTMD_MODALITY_GEN_AUDIO);
+     }
+ 
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index 7dcec85..8086f16 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -1726,6 +1726,7 @@ struct mtmd_model_params {
+     // custom value provided by user, -1 if not set
+     int32_t image_min_tokens = -1;
+     int32_t image_max_tokens = -1;
++    bool audio_input_only = false;
+     bool no_alloc = false; // only create the tensors, do not read their data
+     mtmd_progress_callback progress_callback = nullptr;
+     void * progress_callback_user_data = nullptr;
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 29ab39e..7618529 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -620,6 +620,7 @@ mtmd_context_params mtmd_context_params_default() {
+         /* batch_max_tokens  */ 1024,
+         /* progress_callback */ nullptr,
+         /* progress_callback_user_data */ nullptr,
++        /* audio_input_only  */ false,
+     };
+     return params;
+ }
+@@ -952,6 +953,7 @@ struct mtmd_context {
+         mtmd_model_params model_params;
+         model_params.image_min_tokens            = ctx_params.image_min_tokens;
+         model_params.image_max_tokens            = ctx_params.image_max_tokens;
++        model_params.audio_input_only            = ctx_params.audio_input_only;
+         model_params.no_alloc                    = no_alloc;
+         model_params.progress_callback           = ctx_params.progress_callback;
+         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 52c6945..da4db3f 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -134,6 +134,9 @@ struct mtmd_context_params {
+     // If it returns false, model loading is immediately aborted.
+     mtmd_progress_callback progress_callback;
+     void * progress_callback_user_data;
++
++    // load only the part that hears, not the ones for images and speech output (default: false)
++    bool audio_input_only;
+ };
+ 
+ MTMD_API const char * mtmd_default_marker(void);

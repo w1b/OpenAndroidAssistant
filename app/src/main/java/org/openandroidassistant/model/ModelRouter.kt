@@ -43,7 +43,7 @@ class ModelRouter
 constructor(
   private val settings: SettingsRepository,
   private val secrets: SecretStore,
-  val local: LitertChatModel,
+  val local: OmniChatModel,
 ) {
   fun providerName(provider: ModelProvider): String =
     when (provider) {
@@ -54,15 +54,11 @@ constructor(
     }
 
   fun active(s: AssistantSettings): ActiveModel {
-    local.selected = org.openandroidassistant.data.model.LocalModel.byId(s.localModel)
-    return activeFor(s)
-  }
-
-  private fun activeFor(s: AssistantSettings): ActiveModel =
-    when (s.effectiveProvider) {
+    local.hearing = s.localHearing
+    return when (s.effectiveProvider) {
       ModelProvider.PROVIDER_LOCAL ->
-        if (local.isInstalled()) ActiveModel.TurnBased(local, providerName(ModelProvider.PROVIDER_LOCAL))
-        else ActiveModel.Unavailable("${local.selected.displayName} isn't downloaded yet. You can get it in the app.")
+        if (local.isInstalled) ActiveModel.TurnBased(local, providerName(ModelProvider.PROVIDER_LOCAL))
+        else ActiveModel.Unavailable("The on-device model isn't downloaded yet. You can get it in the app.")
       ModelProvider.PROVIDER_OPENAI -> {
         val key = secrets.get(Secret.OPENAI_KEY) ?: return ActiveModel.Unavailable("Add your OpenAI API key in settings first.")
         ActiveModel.TurnBased(OpenAiChatModel(key, s.effectiveOpenAiModel, s.effectiveOpenAiReasoning), "OpenAI")
@@ -76,9 +72,10 @@ constructor(
         ActiveModel.TurnBased(OpenRouterChatModel(key, openRouterInfo(s), s.effectiveOpenRouterReasoning), "OpenRouter")
       }
     }
+  }
 
   /** The local model, when it's installed, for the fallback setting. */
-  fun localFallback(): ChatModel? = local.takeIf { it.isInstalled() }
+  fun localFallback(): ChatModel? = local.takeIf { it.isInstalled }
 
   private fun openRouterInfo(s: AssistantSettings): OpenRouterModelInfo {
     val id = s.effectiveOpenRouterModel

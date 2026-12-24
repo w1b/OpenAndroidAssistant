@@ -459,11 +459,11 @@ constructor(
     if (c.model.isLocal) scope.launch { warmLocalModel() }
   }
 
-  /** Prepares the next on-device conversation while idle (see LitertChatModel.warmUp). */
+  /** Prepares the next on-device conversation while idle (see OmniChatModel.warmUp). */
   suspend fun warmLocalModel() {
     val settings = settingsRepository.current()
     if (conv != null || settings.effectiveProvider != org.openandroidassistant.proto.ModelProvider.PROVIDER_LOCAL) return
-    router.active(settings) // selects the configured local model
+    router.active(settings) // applies the settings to the local model
     if (router.local.loadState.value != LoadState.Ready) return
     val setup =
       ConversationSpecBuilder.build(
@@ -550,11 +550,19 @@ constructor(
         is TurnLoop.Outcome.Failed -> {
           val fallback = handleFailure(c, outcome.error) ?: break
           c = fallback
-          input = firstInput
+          input = firstInput.readableBy(c)
         }
       }
     }
     enterIdle()
+  }
+
+  /** The same turn for [c], which may need a transcript of what another model would have heard. */
+  private suspend fun Captured.readableBy(c: Conv): Captured {
+    val speech = pcm
+    if (text != null || speech == null || c.kind == ModelKind.AUDIO_IN) return this
+    val transcript = runCatching { sttSessions.session(c.settings)?.transcribe(speech) }.onFailure { Log.w(TAG, "couldn't transcribe for the fallback", it) }
+    return Captured(speech, transcript.getOrNull()?.asSentence(), typed)
   }
 
   private suspend fun runOneTurn(c: Conv, captured: Captured): TurnLoop.Outcome {

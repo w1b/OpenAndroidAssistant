@@ -4,11 +4,14 @@
  */
 package org.openandroidassistant.tools
 
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.openandroidassistant.model.parametersJsonSchema
 
 class ToolSchemaTest {
   @Test
@@ -35,12 +38,11 @@ class ToolSchemaTest {
           ),
       )
 
-    val parameters = schema.toFunctionDeclarationJson().getAsJsonObject("parameters")
-    val hour = parameters.getAsJsonObject("properties").getAsJsonObject("hour")
-    assertEquals(0.0, hour.get("minimum").asDouble, 0.0)
-    assertEquals(23.0, hour.get("maximum").asDouble, 0.0)
-    assertEquals(listOf("hour"), parameters.getAsJsonArray("required").map { it.asString })
-    assertFalse(parameters.getAsJsonObject("properties").getAsJsonObject("label").has("nullable"))
+    val parameters = schema.parametersJsonSchema()
+    val hour = parameters.getValue("properties").jsonObject.getValue("hour").jsonObject
+    assertEquals(0.0, hour.getValue("minimum").jsonPrimitive.double, 0.0)
+    assertEquals(23.0, hour.getValue("maximum").jsonPrimitive.double, 0.0)
+    assertEquals(listOf("hour"), parameters.getValue("required").jsonArray.map { it.jsonPrimitive.content })
   }
 
   @Test
@@ -81,8 +83,8 @@ class ToolSchemaTest {
         "A contact id.",
         handleType = HandleType.CONTACT,
       )
-    val json = param.toSchemaJson()
-    assertEquals("STRING", json.get("type").asString)
-    assertTrue(!json.has("handleType"))
+    val json = ToolSchema("call", "Calls someone.", listOf(param)).parametersJsonSchema().getValue("properties").jsonObject.getValue("recipient").jsonObject
+    assertEquals(setOf("type", "description"), json.keys)
+    assertEquals("string", json.getValue("type").jsonPrimitive.content)
   }
 }

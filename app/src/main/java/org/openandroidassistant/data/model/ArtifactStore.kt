@@ -14,10 +14,8 @@ import javax.inject.Singleton
 @Singleton
 class ArtifactStore @Inject constructor(@ApplicationContext private val context: Context) {
 
-  // Artifacts live in *internal* storage (ext4), not getExternalFilesDir. On FUSE-backed
-  // external storage, LiteRT-LM's ParallelFileSectionLoading mmap hangs during engine init on
-  // some devices (observed on Pixel 8a / GrapheneOS). Internal storage is ext4 and loads
-  // reliably; the ~2.6 GB cost is acceptable.
+  // Internal storage, not getExternalFilesDir: models are mapped into memory, and external storage
+  // goes through FUSE.
   fun artifactDir(artifact: Artifact): File = File(context.filesDir, "artifacts/${artifact.id}")
 
   /** The path consumers load: the model file itself, or the unzipped directory for zips. */
@@ -42,5 +40,11 @@ class ArtifactStore @Inject constructor(@ApplicationContext private val context:
 
   fun delete(artifact: Artifact) {
     artifactDir(artifact).deleteRecursively()
+  }
+
+  /** Frees the gigabytes held by on-device models the app has replaced. */
+  fun deleteRetired() {
+    for (id in Artifacts.RETIRED) File(context.filesDir, "artifacts/$id").deleteRecursively()
+    File(context.filesDir, "litertlm-cache").deleteRecursively()
   }
 }

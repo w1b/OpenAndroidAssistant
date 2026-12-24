@@ -136,15 +136,15 @@ message AssistantSettings {
   // Use the installed local model when the cloud can't be reached.
   bool local_fallback_enabled = 21;
   bool load_model_on_boot = 22;
-  // Local model import escape hatch. Empty means the built-in model.
-  string imported_model_path = 23;
+  // 23: an imported model file, 28: the chosen on-device model, from when there were several.
+  reserved 23, 28;
   // Cached OpenRouter facts about openrouter_model, refreshed when the model changes.
   bool openrouter_model_accepts_audio = 24;
   bool openrouter_model_native_search = 25;
   string openrouter_model_name = 26;
   bool openrouter_model_info_cached = 27;
-  // On-device model id (LocalModel). Empty: Gemma 4 E2B.
-  string local_model = 28;
+  // The on-device model hears the user directly instead of reading a transcript. Experimental.
+  bool local_hearing = 29;
 
   // ---------------------------------------------------------------- web and places
   string searxng_url = 30;

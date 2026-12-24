@@ -25,7 +25,28 @@ android {
     versionName = "0.1.0"
 
     // -Poaa.abi=arm64-v8a builds for one ABI only: a much smaller APK for testing on a phone.
-    (project.findProperty("oaa.abi") as String?)?.let { ndk { abiFilters += it } }
+    val abi = project.findProperty("oaa.abi") as String?
+    abi?.let { ndk { abiFilters += it } }
+
+    // The on-device model's engine. x86_64 is for emulators and runs on the CPU.
+    externalNativeBuild {
+      cmake {
+        abiFilters += abi?.let(::listOf) ?: listOf("arm64-v8a", "x86_64")
+        targets += "omni"
+        // Release in debug builds too: unoptimized, it takes minutes to answer.
+        arguments += "-DCMAKE_BUILD_TYPE=Release"
+        // A llama.cpp checkout to build instead of the pinned download (src/main/cpp/CMakeLists.txt).
+        (project.findProperty("oaa.llama") as String?)?.let { arguments += "-DFETCHCONTENT_SOURCE_DIR_LLAMA=$it" }
+      }
+    }
+  }
+
+  ndkVersion = "28.2.13676358"
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "3.24.0+"
+    }
   }
 
   buildTypes {
@@ -68,7 +89,6 @@ dependencies {
   implementation(libs.androidx.work.runtime)
   implementation(libs.androidx.datastore)
   implementation(libs.com.google.code.gson)
-  implementation(libs.litertlm)
   implementation(libs.commonmark)
   implementation(libs.richtext)
   implementation(libs.protobuf.javalite)

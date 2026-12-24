@@ -215,6 +215,40 @@ class TurnLoopTest {
   }
 
   @Test
+  fun givesUpOnACallThatKeepsFailing() = runTest {
+    val failing = msg("", "launch_rockets" to mapOf("to" to "moon"))
+    val session = ScriptedSession(failing, failing, failing, msg("Hello."))
+    val host = FakeHost()
+    val loop = loop(session)
+    assertEquals(TurnLoop.Outcome.Ended(waitForReply = false), loop.runTurn(host, user))
+    assertEquals(listOf(GIVE_UP_PHRASE), host.spoken)
+    assertEquals(3, session.inputs.size)
+    // The last call's result still reaches the model, with the next request.
+    loop.runTurn(host, user)
+    assertEquals("launch_rockets", session.inputs[3].toolResults.single().name)
+  }
+
+  @Test
+  fun differentFailuresAndRepeatedSuccessesAreFine() = runTest {
+    val skip = msg("", "skip" to mapOf("q" to "next"))
+    val tries = listOf("a", "b", "c", "d").map { msg("", "launch_rockets" to mapOf("to" to it)) }
+    val host = FakeHost()
+    val session = ScriptedSession(*tries.toTypedArray(), skip, skip, skip, skip, msg("Done."))
+    loop(session, FakeTool("skip")).runTurn(host, user)
+    assertEquals(emptyList<String>(), host.spoken)
+    assertEquals(9, session.inputs.size)
+  }
+
+  @Test
+  fun givesUpOnATurnThatNeverEnds() = runTest {
+    val session = ScriptedSession(*Array(40) { msg("", "skip" to mapOf("q" to "$it")) })
+    val host = FakeHost()
+    loop(session, FakeTool("skip")).runTurn(host, user)
+    assertEquals(listOf(GIVE_UP_PHRASE), host.spoken)
+    assertEquals(30, session.inputs.size)
+  }
+
+  @Test
   fun declinedApprovalSkipsTheToolAndPassesTheReplyOn() = runTest {
     val tool = FakeTool("send_message", level = ApprovalLevel.LOW)
     val audio = AudioSegment(ByteArray(3200))

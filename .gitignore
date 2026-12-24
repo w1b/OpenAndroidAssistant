@@ -21,7 +21,7 @@ captures/
 release/
 
 # Downloaded model artifacts (never committed; fetched at runtime)
-*.litertlm
+*.gguf
 *.task
 
 # Local voice benchmark recordings (may contain personal speech)

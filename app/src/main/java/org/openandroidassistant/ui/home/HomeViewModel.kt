@@ -21,8 +21,8 @@ import org.openandroidassistant.data.model.DownloadState
 import org.openandroidassistant.data.settings.SecretStore
 import org.openandroidassistant.data.settings.SettingsRepository
 import org.openandroidassistant.data.settings.effectiveProvider
-import org.openandroidassistant.data.settings.openRouterAcceptsAudio
 import org.openandroidassistant.model.ActiveModel
+import org.openandroidassistant.model.ModelKind
 import org.openandroidassistant.model.ModelRouter
 import org.openandroidassistant.permissions.AppCapability
 import org.openandroidassistant.proto.ModelProvider
@@ -59,12 +59,10 @@ constructor(
   private val revision = MutableStateFlow(0)
 
   val uiState: StateFlow<HomeUiState> =
-    combine(settings.settings, secrets.present, downloads.state(Artifacts.LLM), downloads.state(Artifacts.SPEECH), revision) { s, _, llm, stt, _ ->
+    combine(settings.settings, secrets.present, downloads.state(Artifacts.OMNI), downloads.state(Artifacts.SPEECH), revision) { s, _, llm, stt, _ ->
       val active = router.active(s)
       val provider = s.effectiveProvider
-      // Speech recognition is needed for voice approval, and for every model that gets a transcript.
-      val transcriptModel =
-        provider == ModelProvider.PROVIDER_OPENAI || (provider == ModelProvider.PROVIDER_OPENROUTER && !s.openRouterAcceptsAudio)
+      val transcriptModel = (active as? ActiveModel.TurnBased)?.model?.kind == ModelKind.TEXT_ONLY
       val steps = buildList {
         if (!AppCapability.MICROPHONE.isGranted(context)) add(SetupStep.MICROPHONE)
         if (active is ActiveModel.Unavailable) {
@@ -77,6 +75,7 @@ constructor(
             }
           )
         }
+        // Needed for voice approval, and by every model that gets a transcript.
         if (stt !is DownloadState.Installed) add(SetupStep.SPEECH)
       }
       HomeUiState(

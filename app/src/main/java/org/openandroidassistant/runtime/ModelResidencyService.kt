@@ -20,7 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.openandroidassistant.R
-import org.openandroidassistant.model.LitertChatModel
+import org.openandroidassistant.model.OmniChatModel
 
 /**
  * Keeps the local model loaded as a foreground service. Best-effort: Android may still kill a
@@ -30,7 +30,7 @@ import org.openandroidassistant.model.LitertChatModel
 @AndroidEntryPoint
 class ModelResidencyService : Service() {
 
-  @Inject lateinit var localModel: LitertChatModel
+  @Inject lateinit var localModel: OmniChatModel
   @Inject lateinit var controller: org.openandroidassistant.orchestrator.ConversationController
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

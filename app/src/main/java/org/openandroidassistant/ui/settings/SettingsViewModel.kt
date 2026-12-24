@@ -14,16 +14,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.openandroidassistant.data.HistoryRecorder
 import org.openandroidassistant.data.model.Artifacts
 import org.openandroidassistant.data.model.DownloadRepository
 import org.openandroidassistant.data.model.DownloadState
-import org.openandroidassistant.data.model.LocalModel
 import org.openandroidassistant.data.settings.ExtraHeader
 import org.openandroidassistant.data.settings.Secret
 import org.openandroidassistant.data.settings.SecretStore
@@ -66,14 +62,11 @@ constructor(
 
   val secrets: StateFlow<Map<Secret, String>> = secretStore.present
 
-  /** Download state of the chosen on-device model. */
-  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
   val localModel: StateFlow<DownloadState> =
-    repository.settings
-      .map { LocalModel.byId(it.localModel) }
-      .distinctUntilChanged()
-      .flatMapLatest { downloads.state(it.artifact) }
-      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadState.NotInstalled)
+    downloads.state(Artifacts.OMNI).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadState.NotInstalled)
+
+  val localEars: StateFlow<DownloadState> =
+    downloads.state(Artifacts.OMNI_EARS).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadState.NotInstalled)
 
   val speechModel: StateFlow<DownloadState> =
     downloads.state(Artifacts.SPEECH).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadState.NotInstalled)
@@ -205,7 +198,8 @@ constructor(
 
   fun download(which: String) =
     when (which) {
-      "llm" -> downloads.enqueue(LocalModel.byId(settings.value.localModel).artifact)
+      "llm" -> downloads.enqueue(Artifacts.OMNI)
+      "ears" -> downloads.enqueue(Artifacts.OMNI_EARS)
       "stt" -> downloads.enqueue(Artifacts.SPEECH)
       else -> downloads.enqueue(Artifacts.KITTEN_TTS_NANO_EN)
     }
