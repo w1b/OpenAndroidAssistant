@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+ Copyright 2026 OpenAndroidAssistant contributors
+ SPDX-License-Identifier: AGPL-3.0-or-later
+
+ Yap for themed icons: one color, his face cut out.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+  <path
+      android:fillColor="#FFFFFFFF"
+      android:fillType="evenOdd"
+      android:pathData="M46.83,36.7C63.83,35.21 71.62,40.35 72.8,53.82C73.98,67.29 67.19,73.7 50.19,75.19C33.19,76.68 25.4,71.54 24.22,58.07C23.04,44.6 29.83,38.18 46.83,36.7ZM39.01,58.16L38.21,49A2.76,2.76 0 0 1 43.7,48.51L44.51,57.68A2.76,2.76 0 0 1 39.01,58.16ZM60.09,56.32L59.28,47.15A2.76,2.76 0 0 0 53.79,47.63L54.59,56.8A2.76,2.76 0 0 0 60.09,56.32ZM42.34,61.79Q50.01,62.55 57.43,60.47Q51.13,75.3 42.34,61.79Z" />
+  <path
+      android:fillColor="#FFFFFFFF"
+      android:strokeColor="#FFFFFFFF"
+      android:strokeWidth="2.3"
+      android:strokeLineJoin="round"
+      android:pathData="M32.22,70.3C34.65,77.01 34.06,80.76 30.59,83.37Q29.36,85.09 32.09,84.62C40.83,84.32 47.39,80.05 50.45,72.86Z" />
+  <path
+      android:strokeColor="#FFFFFFFF"
+      android:strokeWidth="3.93"
+      android:strokeLineCap="round"
+      android:pathData="M70.04,35.11L70.22,30.14" />
+  <path
+      android:strokeColor="#FFFFFFFF"
+      android:strokeWidth="3.93"
+      android:strokeLineCap="round"
+      android:pathData="M74.79,36.6L80.33,30.45" />
+  <path
+      android:strokeColor="#FFFFFFFF"
+      android:strokeWidth="3.93"
+      android:strokeLineCap="round"
+      android:pathData="M76.77,41.16L81.69,40.47" />
+</vector>

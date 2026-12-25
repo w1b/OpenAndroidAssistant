@@ -76,6 +76,9 @@ interface TurnHost {
 
   fun onToolFinished(tool: AssistantTool)
 
+  /** What [tool] returned, before the model sees it. Not called when the turn is interrupted. */
+  fun onToolOutcome(tool: AssistantTool, outcome: ToolOutcome) {}
+
   /** Every tool call of a message and what the app answered, for the saved history. */
   fun onToolResult(call: ModelToolCall, result: ToolResult) {}
 
@@ -399,6 +402,7 @@ class TurnLoop(
         host.onToolFinished(tool)
       }
 
+    host.onToolOutcome(tool, execution.outcome)
     if (execution.outcome is ToolOutcome.Success && !tool.metadata.cancellable) {
       completedActions += tool.metadata.title
     }

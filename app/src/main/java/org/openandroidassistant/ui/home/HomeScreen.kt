@@ -33,7 +33,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -120,9 +126,13 @@ fun HomeScreen(
           textAlign = TextAlign.Center,
           modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
         )
+        var button by remember { mutableStateOf<Offset?>(null) }
         Button(
-          onClick = { AssistantOverlayActivity.launch(context, TriggerSource.IN_APP) },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(64.dp),
+          // Yap hops out of the button.
+          onClick = { AssistantOverlayActivity.launch(context, TriggerSource.IN_APP, from = button) },
+          modifier =
+            Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(64.dp)
+              .onGloballyPositioned { button = it.positionInWindow() + Offset(it.size.width / 2f, it.size.height / 2f) },
         ) {
           Icon(Icons.Filled.Mic, null)
           Text("  Talk to the assistant", style = MaterialTheme.typography.titleMedium)

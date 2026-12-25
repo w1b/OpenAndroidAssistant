@@ -38,6 +38,10 @@ sealed interface RenderCard {
     val precipitationChance: String?,
     /** The rest of the day, hour by hour, for the scrollable strip. */
     val hours: List<HourForecast> = emptyList(),
+    /** The sun is up there now, or it's a forecast for another day. */
+    val daylight: Boolean = true,
+    /** The day as a whole ("rain"), where [summary] is right now. */
+    val outlook: String = summary,
   ) : RenderCard
 
   data class HourForecast(val label: String, val temperature: String, val summary: String, val precipitationChance: String?)
@@ -127,22 +131,46 @@ data class ApprovalUi(
   val listening: Boolean,
   /** Realtime: the voice model can't hear the user right now. */
   val realtime: Boolean = false,
+  /** Tells one approval from the next. */
+  val id: Long = 0,
 )
 
 /** Realtime-only overlay state. */
 data class RealtimeUi(
   val userLevel: Float = 0f,
-  val assistantLevel: Float = 0f,
   val muted: Boolean = false,
   /** "Checking your calendar…" while a tool runs. */
   val activity: String? = null,
-  /** Live caption of what the user is saying. */
-  val userCaption: String = "",
 )
+
+/** The assistant was called: how, and [id] so the same way twice counts as two. */
+data class Entrance(val id: Long, val source: TriggerSource)
+
+/** The tool being used, or last used this turn. [card] is what it found or did, if that can be drawn. */
+data class ToolCue(val id: Long, val toolId: String, val status: Status, val card: RenderCard? = null) {
+  enum class Status {
+    RUNNING,
+    /** Looked something up. */
+    DONE,
+    /** Did something: sent, set, saved. */
+    ACTED,
+    FAILED,
+  }
+}
+
+/** The last approval's answer. */
+data class ApprovalAnswer(val id: Long, val approved: Boolean)
+
+enum class NoticeKind {
+  /** The cloud model can't be reached. */
+  UNREACHABLE,
+  OTHER,
+}
 
 /** Everything the overlay renders. */
 data class OverlayUiState(
   val visible: Boolean = false,
+  val entrance: Entrance? = null,
   val phase: AssistantPhase = AssistantPhase.IDLE,
   val modelKind: ModelKind = ModelKind.AUDIO_IN,
   /** Smoothed mic level 0..1 while listening. */
@@ -155,7 +183,10 @@ data class OverlayUiState(
   val workingLabel: String? = null,
   /** The conversation so far; the last one is front and center. */
   val exchanges: List<Exchange> = emptyList(),
+  /** What the current turn is using. */
+  val tool: ToolCue? = null,
   val approval: ApprovalUi? = null,
+  val answer: ApprovalAnswer? = null,
   val unlockPrompt: String? = null,
   /** The keyboard is open for a typed turn. */
   val typing: Boolean = false,
@@ -163,4 +194,7 @@ data class OverlayUiState(
   val realtime: RealtimeUi? = null,
   /** A one-line error shown with the reply, e.g. "Can't reach OpenRouter". */
   val notice: String? = null,
+  val noticeKind: NoticeKind = NoticeKind.OTHER,
+  /** Replies light up as they're spoken (a setting). */
+  val highlightSpeech: Boolean = true,
 )

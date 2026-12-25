@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.openandroidassistant.audio.AudioBus
+import org.openandroidassistant.audio.PlaybackLoudness
 import org.openandroidassistant.audio.rms
 import org.openandroidassistant.model.parseArguments
 import org.openandroidassistant.realtime.LIVE_SAMPLE_RATE
@@ -89,6 +90,8 @@ class RealtimeConversation(
   private val pendingCalls = mutableMapOf<String, Int>()
   private val resultsAwaitingContinue = mutableSetOf<String>()
   private val stateLock = Mutex()
+  /** Calls run side by side, but are asked about one by one: a yes is for the card on screen. */
+  private val approvals = Mutex()
   private val transcript = mutableListOf<Pair<String, String>>()
   private var exchangeId = 0L
   private var speechPartId = 0L
@@ -111,7 +114,6 @@ class RealtimeConversation(
       is LiveEvent.OutputAudio -> {
         touch()
         player.write(event.pcm)
-        host.update { s -> s.copy(realtime = s.realtime?.copy(assistantLevel = levelOf(event.pcm))) }
       }
       is LiveEvent.InputTranscript -> {
         touch()
@@ -181,10 +183,8 @@ class RealtimeConversation(
     session.sendTyped(text)
   }
 
-  private fun levelOf(pcm: ByteArray): Float {
-    val shorts = ShortArray(pcm.size / 2) { i -> ((pcm[2 * i].toInt() and 0xFF) or (pcm[2 * i + 1].toInt() shl 8)).toShort() }
-    return shorts.rms()
-  }
+  /** How loud the voice model is right now, 0..1. */
+  fun voiceLevel(): Float = player.level()
 
   // ---------------------------------------------------------------- captions
 
@@ -198,7 +198,6 @@ class RealtimeConversation(
       val text = transcript.last().second
       host.update { s ->
         s.copy(
-          realtime = s.realtime?.copy(userCaption = text),
           exchanges = s.exchanges.map { if (it.id == exchangeId) it.copy(user = UserEntry.Text(text.trim(), typed = false)) else it },
         )
       }
@@ -229,7 +228,7 @@ class RealtimeConversation(
     exchangeId = ids.incrementAndGet()
     lastSpeaker = null
     val exchange = Exchange(exchangeId, user)
-    host.update { it.copy(exchanges = it.exchanges + exchange) }
+    host.update { it.copy(exchanges = it.exchanges + exchange, tool = null) }
   }
 
   private fun addCards(cards: List<RenderCard>) {
@@ -294,8 +293,16 @@ class RealtimeConversation(
         return declinedJson("The user declined, so nothing was done." + (said?.let { " They said: \"$it\"" } ?: ""))
       }
     }
-    host.update { s -> s.copy(realtime = s.realtime?.copy(activity = tool.metadata.progressPhrase?.removeSuffix(".")?.plus("…"))) }
+    val cueId = ids.incrementAndGet()
+    host.update { s ->
+      s.copy(
+        realtime = s.realtime?.copy(activity = tool.metadata.progressPhrase?.removeSuffix(".")?.plus("…")),
+        tool = ToolCue(cueId, tool.metadata.id, ToolCue.Status.RUNNING),
+      )
+    }
     val result = executor.run(tool, validated, toolContext)
+    // Tools run side by side here: a newer one keeps the stage.
+    host.update { s -> if (s.tool?.id == cueId) s.copy(tool = toolCue(cueId, tool, result.outcome)) else s }
     addCards(result.autoShown.mapNotNull { org.openandroidassistant.overlay.RendererRegistry.render(it) })
     (result.outcome as? ToolOutcome.Success)?.handoff?.let { handoff ->
       session.appendCommentary(handoff.phrase)
@@ -312,7 +319,9 @@ class RealtimeConversation(
    * Realtime approval: the card shows, the user's mic is muted to the voice model,
    * the voice model is asked to say the approval question, and the local recognizer decides.
    */
-  private suspend fun approve(request: ApprovalRequest): ApprovalDecision {
+  private suspend fun approve(request: ApprovalRequest): ApprovalDecision = approvals.withLock { askOne(request) }
+
+  private suspend fun askOne(request: ApprovalRequest): ApprovalDecision {
     approvalPending = true
     session.setMuted(true)
     try {
@@ -390,10 +399,12 @@ class RealtimeConversation(
         .setTransferMode(AudioTrack.MODE_STREAM)
         .build()
     private var queuedBytes = AtomicLong()
+    private val loudness = PlaybackLoudness(LIVE_SAMPLE_RATE)
     private val job =
       scope.launch(Dispatchers.IO) {
         track.play()
         for (chunk in queue) {
+          loudness.append(chunk)
           track.write(chunk, 0, chunk.size)
           queuedBytes.addAndGet(-chunk.size.toLong())
         }
@@ -405,6 +416,8 @@ class RealtimeConversation(
       queue.trySend(pcm)
     }
 
+    fun level(): Float = loudness.at(runCatching { Integer.toUnsignedLong(track.playbackHeadPosition) }.getOrDefault(-1L))
+
     fun bufferedMs(): Long = queuedBytes.get() * 1000 / (LIVE_SAMPLE_RATE * 2)
 
     fun flush() {
@@ -412,7 +425,9 @@ class RealtimeConversation(
       queuedBytes.set(0)
       runCatching {
         track.pause()
+        // Starts the playback position over too.
         track.flush()
+        loudness.clear()
         track.play()
       }
     }

@@ -74,6 +74,18 @@ constructor(
   private val stopGeneration = AtomicLong(0)
   @Volatile private var fadeRequested = false
 
+  private class Playing(val track: AudioTrack, val startFrame: Long, val loudness: PlaybackLoudness)
+
+  @Volatile private var playing: Playing? = null
+
+  /** How loud the voice is right now, 0..1. */
+  fun level(): Float {
+    val now = playing ?: return 0f
+    // The track can be released between the two lines.
+    val head = runCatching { Integer.toUnsignedLong(now.track.playbackHeadPosition) }.getOrNull() ?: return 0f
+    return now.loudness.at(head - now.startFrame)
+  }
+
   /** True while anything is being spoken. */
   @Volatile
   var isSpeaking: Boolean = false
@@ -296,6 +308,7 @@ constructor(
           track.write(silence, 0, silence.size)
         }
         onPlaybackProgress?.let { listener -> runCatching { listener(null) } }
+        playing = Playing(track, base + pauseFrames, PlaybackLoudness(audio.sampleRate, audio.channels).apply { append(bytes, audio.dataOffset) })
         val chunk = 4096
         var offset = audio.dataOffset
         while (offset < bytes.size) {
@@ -332,6 +345,7 @@ constructor(
         completed
       } finally {
         onPlaybackProgress?.let { listener -> runCatching { listener(null) } }
+        playing = null
         activeTrack.set(null)
         if (completed) {
           releaseJob = trackScope.launch {

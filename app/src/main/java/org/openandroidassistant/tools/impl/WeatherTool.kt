@@ -92,7 +92,7 @@ class WeatherTool @Inject constructor() : BaseTool() {
 
   private fun forecastUrl(place: Place, imperial: Boolean): String =
     "https://api.open-meteo.com/v1/forecast?latitude=${place.lat}&longitude=${place.lon}" +
-      "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m" +
+      "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day" +
       "&hourly=temperature_2m,weather_code,precipitation_probability" +
       "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code,sunrise,sunset" +
       "&timezone=auto&forecast_days=7" +
@@ -166,6 +166,8 @@ class WeatherTool @Inject constructor() : BaseTool() {
           low = "$low°",
           precipitationChance = dayPrecip?.let { "$it%" },
           hours = hours,
+          daylight = day != today || current["is_day"]?.asInt != 0,
+          outlook = weatherCodeText(daily.getAsJsonArray("weather_code")[d].asInt),
         ),
     )
   }

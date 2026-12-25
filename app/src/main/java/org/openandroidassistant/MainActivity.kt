@@ -37,7 +37,8 @@ class MainActivity : ComponentActivity() {
     if (!BuildConfig.DEBUG) return
     val text = intent.getStringExtra(AssistantOverlayActivity.EXTRA_DEBUG_TEXT)
     val audio = intent.getStringExtra(AssistantOverlayActivity.EXTRA_DEBUG_AUDIO_PATH)
-    if (text.isNullOrBlank() && audio.isNullOrBlank()) return
+    val preview = intent.getStringExtra(AssistantOverlayActivity.EXTRA_DEBUG_PREVIEW)
+    if (text.isNullOrBlank() && audio.isNullOrBlank() && preview.isNullOrBlank()) return
     val overlay = AssistantOverlayActivity.intent(this, TriggerSource.IN_APP)
     overlay.putExtras(intent)
     startActivity(overlay)

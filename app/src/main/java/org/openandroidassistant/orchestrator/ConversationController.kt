@@ -79,6 +79,7 @@ import org.openandroidassistant.tools.ApprovalLevel
 import org.openandroidassistant.tools.AssistantTool
 import org.openandroidassistant.tools.Handoff
 import org.openandroidassistant.tools.ToolContext
+import org.openandroidassistant.tools.ToolOutcome
 import org.openandroidassistant.tools.ToolEnvironment
 import org.openandroidassistant.tools.ToolRegistry
 import org.openandroidassistant.tools.ValidatedCall
@@ -107,6 +108,8 @@ private const val APPROVAL_LISTEN_MS = 8_000L
 private const val APPROVAL_TIMEOUT_MS = 30_000L
 private const val UNLOCK_TIMEOUT_MS = 30_000L
 private const val WAVEFORM_POINTS = 48
+/** Above this, a frame may be quiet speech. */
+private const val WHISPER_RMS = 0.012f
 
 /**
  * The turn-based assistant: owns the conversation, the mic, speech,
@@ -193,6 +196,7 @@ constructor(
   fun onTrigger(source: TriggerSource) {
     Log.i(PERF_TAG, "turn_trigger source=$source")
     interrupt("The user started a new request.")
+    update { it.copy(entrance = Entrance(ids.getAndIncrement(), source)) }
     startListening(prewarm = true)
   }
 
@@ -231,6 +235,9 @@ constructor(
     idleJob?.cancel()
   }
 
+  /** How loud the assistant's voice is right now, 0..1, for Yap's mouth. Cheap: it's read every frame. */
+  fun voiceLevel(): Float = realtime?.voiceLevel() ?: tts.level()
+
   fun onKeyboardToggled(open: Boolean) {
     onOverlayInteraction()
     if (open) {
@@ -254,14 +261,16 @@ constructor(
       return
     }
     interrupt("The user typed something new.")
-    update { it.copy(typing = false, visible = true) }
+    update { it.copy(typing = false, visible = true, notice = null) }
     job = scope.launch {
       val c = ensureConversation() ?: return@launch
       runTurns(c, Captured(text = typed, typed = true))
     }
   }
 
-  fun onApproveTapped() {
+  /** [id]: the approval that was on screen, so a tap meant for one can't approve the next. */
+  fun onApproveTapped(id: Long? = null) {
+    if (id != null && id != _uiState.value.approval?.id) return
     pendingApproval?.complete(true)
   }
 
@@ -327,7 +336,9 @@ constructor(
     val weather =
       RenderCard.Weather(
         "London, England", "cloudy", "52°", "61°", "48°", "70%",
-        listOf(RenderCard.HourForecast("4 PM", "52°", "cloudy", "10%"), RenderCard.HourForecast("5 PM", "51°", "rain", "60%"), RenderCard.HourForecast("6 PM", "50°", "rain", "70%")),
+        listOf("3 PM" to 10, "4 PM" to 20, "5 PM" to 60, "6 PM" to 70, "7 PM" to 70, "8 PM" to 40, "9 PM" to 20).mapIndexed { i, (hour, rain) ->
+          RenderCard.HourForecast(hour, "${53 - i / 2}°", if (rain >= 40) "rain" else "cloudy", "$rain%")
+        },
       )
     val base = OverlayUiState(visible = true)
     _uiState.value =
@@ -340,12 +351,21 @@ constructor(
         "speaking" ->
           base.copy(
             phase = AssistantPhase.SPEAKING,
-            exchanges = listOf(Exchange(1, UserEntry.Voice, listOf(ExchangePart.Speech(2, "It's 11 degrees and cloudy in London, with rain after three. I'd bring a jacket.", 30), ExchangePart.Card(weather)))),
+            tool = ToolCue(9, "get_weather", ToolCue.Status.DONE, weather),
+            exchanges =
+              listOf(
+                Exchange(
+                  1,
+                  UserEntry.Text("Do I need an umbrella in London?", typed = false),
+                  listOf(ExchangePart.Speech(2, "Yes, bring one. It's dry now, but rain starts around five.", 32), ExchangePart.Card(weather)),
+                )
+              ),
           )
         "realtime" ->
           base.copy(
             modelKind = ModelKind.REALTIME,
-            realtime = RealtimeUi(userLevel = 0.04f, assistantLevel = 0.12f, activity = "Checking your calendar…"),
+            realtime = RealtimeUi(userLevel = 0.04f, activity = "Checking your calendar…"),
+            tool = ToolCue(4, "find_events", ToolCue.Status.RUNNING),
             exchanges = listOf(Exchange(1, UserEntry.Text("What's on my calendar tomorrow?", typed = false), listOf(ExchangePart.Speech(2, "Let me check.")))),
           )
         "realtime_approval" ->
@@ -355,6 +375,71 @@ constructor(
             realtime = RealtimeUi(muted = false),
             approval = ApprovalUi(org.openandroidassistant.tools.ApprovalCard("Send message", "Harold Finch", "I'm gonna be late."), ApprovalLevel.LOW, listening = true, realtime = true),
             exchanges = listOf(Exchange(1, UserEntry.Text("Text Harold that I'm gonna be late", typed = false))),
+          )
+        "approval" ->
+          base.copy(
+            phase = AssistantPhase.APPROVAL,
+            approval = ApprovalUi(org.openandroidassistant.tools.ApprovalCard("Send message", "Harold Finch", "I'm gonna be ten minutes late."), ApprovalLevel.LOW, listening = true),
+            exchanges = listOf(Exchange(1, UserEntry.Text("Text Harold that I'm gonna be ten minutes late", typed = false))),
+          )
+        "approval_long" ->
+          base.copy(
+            phase = AssistantPhase.APPROVAL,
+            approval =
+              ApprovalUi(org.openandroidassistant.tools.ApprovalCard("Send message", "Harold Finch", "I'm gonna be late. ".repeat(40) + "This is the end."), ApprovalLevel.LOW, listening = true),
+          )
+        "sent" ->
+          base.copy(
+            phase = AssistantPhase.THINKING,
+            answer = ApprovalAnswer(6, approved = true),
+            tool = ToolCue(5, "send_message", ToolCue.Status.ACTED),
+            exchanges =
+              listOf(
+                Exchange(
+                  1,
+                  UserEntry.Text("Text Harold that I'm gonna be ten minutes late", typed = false),
+                  listOf(ExchangePart.Card(RenderCard.Message("Harold Finch", "I'm gonna be ten minutes late.", "now", outgoing = true)), ExchangePart.Speech(2, "Sent.", 5)),
+                )
+              ),
+          )
+        "answering" ->
+          base.copy(
+            phase = AssistantPhase.LISTENING,
+            modelKind = ModelKind.TEXT_ONLY,
+            micLevel = 0.05f,
+            liveTranscript = "The one from work",
+            exchanges =
+              listOf(
+                Exchange(
+                  1,
+                  UserEntry.Text("Text Luke I'll be there in ten minutes", typed = false),
+                  listOf(
+                    ExchangePart.Speech(2, "Which Luke, Luke Suitts or Luke Harper?", 39),
+                    ExchangePart.Card(RenderCard.Contact("Luke Suitts", "(555) 010-0110", null)),
+                    ExchangePart.Card(RenderCard.Contact("Luke Harper", "(555) 010-0123", null)),
+                  ),
+                )
+              ),
+          )
+        "declined" -> base.copy(phase = AssistantPhase.THINKING, answer = ApprovalAnswer(7, approved = false), exchanges = listOf(Exchange(1, UserEntry.Voice)))
+        "waking" -> base.copy(phase = AssistantPhase.WAKING_UP, exchanges = listOf(Exchange(1, UserEntry.Voice)))
+        "unlock" -> base.copy(phase = AssistantPhase.THINKING, unlockPrompt = "Unlock your phone so I can read your messages.", exchanges = listOf(Exchange(1, UserEntry.Voice)))
+        "offline" -> base.copy(notice = "I can't reach OpenRouter right now.", noticeKind = NoticeKind.UNREACHABLE, exchanges = listOf(Exchange(1, UserEntry.Text("What's on my calendar tomorrow?", typed = false))))
+        "sunny" ->
+          base.copy(
+            phase = AssistantPhase.SPEAKING,
+            tool = ToolCue(8, "get_weather", ToolCue.Status.DONE, weather.copy(summary = "clear", outlook = "clear", precipitationChance = "0%", hours = emptyList())),
+            exchanges = listOf(Exchange(1, UserEntry.Voice, listOf(ExchangePart.Speech(2, "Not a cloud up there.", 21)))),
+          )
+        "muted" -> base.copy(modelKind = ModelKind.REALTIME, realtime = RealtimeUi(muted = true))
+        "history" ->
+          base.copy(
+            exchanges =
+              listOf(
+                Exchange(1, UserEntry.Text("Who's my dentist?", typed = false), listOf(ExchangePart.Card(RenderCard.Contact("Dr. Ada Park", "(555) 010-0142", null)), ExchangePart.Speech(2, "Dr. Ada Park.", 13))),
+                Exchange(3, UserEntry.Voice, listOf(ExchangePart.Speech(4, "Tuesday at nine.", 16), ExchangePart.Card(RenderCard.Event("Dentist", "Tue 9:00 – 9:45 AM", "12 Elm Street")))),
+                Exchange(5, UserEntry.Text("What about the rest of the week?", typed = false), listOf(ExchangePart.Speech(6, "Nothing else until Friday.", 26))),
+              )
           )
         "markdown" ->
           base.copy(
@@ -380,6 +465,7 @@ constructor(
       if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) "en-US"
       else settings.ttsLanguage.ifEmpty { "en" }
     highlightSpeech = settings.effectiveSpeechHighlightingEnabled
+    update { it.copy(highlightSpeech = highlightSpeech) }
     conv?.let { c ->
       val fresh = SystemClock.elapsedRealtime() - c.lastActiveAt < settings.effectiveContinueWithinMs
       if (fresh && sameModelSettings(c.settings, settings)) return c
@@ -506,7 +592,7 @@ constructor(
 
   private fun startListening(prewarm: Boolean) {
     idleJob?.cancel()
-    update { it.copy(visible = true, typing = false, notice = null) }
+    update { it.copy(visible = true, typing = false, notice = null, tool = null, answer = null) }
     job =
       scope.launch {
         val settings = settingsRepository.current()
@@ -588,7 +674,7 @@ constructor(
         c.kind == ModelKind.AUDIO_IN -> UserEntry.Voice
         else -> UserEntry.Text(captured.text.orEmpty(), typed = false)
       }
-    update { it.copy(exchanges = it.exchanges + Exchange(exchangeId, userEntry), liveTranscript = "", waveform = emptyList()) }
+    update { it.copy(exchanges = it.exchanges + Exchange(exchangeId, userEntry), liveTranscript = "", waveform = emptyList(), tool = null, answer = null) }
     val note = interruptedNote.also { interruptedNote = null }
     val user =
       UserContent(
@@ -619,7 +705,7 @@ constructor(
         endConversation()
         return openConversation(local, router.providerName(org.openandroidassistant.proto.ModelProvider.PROVIDER_LOCAL), c.settings)
       }
-      deliverNotice("I can't reach ${c.providerName} right now.")
+      deliverNotice("I can't reach ${c.providerName} right now.", kind = NoticeKind.UNREACHABLE)
     } else {
       deliverNotice("Something went wrong with ${c.providerName}.", detail = error.message)
     }
@@ -681,6 +767,7 @@ constructor(
     var reason: EndReason? = null
     var transcript = ""
     var wakeSamples = 0
+    var heard = false
     val startedAt = SystemClock.elapsedRealtime()
     try {
       withContext(Dispatchers.IO) {
@@ -690,8 +777,11 @@ constructor(
           // The chime, heard by a mic that doesn't cancel it, isn't the user starting to speak.
           val speaking = detector.isSpeech(frame) && (mic.echoCancelled || SystemClock.elapsedRealtime() >= chimeHeardUntil.get())
           stream?.let { transcript = it.accept(frame, speaking) }
+          // Loud enough to be a whisper the voice detector missed counts too.
+          if (!mic.wakeWord && (speaking || transcript.isNotBlank() || frame.rms() > WHISPER_RMS)) heard = true
           if (endNow.isCompleted) {
-            reason = EndReason.SILENCE
+            // Tapped again before saying anything: they changed their mind. Silence isn't a request.
+            if (heard) reason = EndReason.SILENCE
             return@listenFrames true
           }
           // The wake word and the pause after it: kept, but the request (and its timeouts) starts after them.
@@ -748,11 +838,11 @@ constructor(
   // ------------------------------------------------------------------ approval
 
   /** [voiceModelAsks]: realtime, where GPT-Live says the question instead of local speech. */
-  private suspend fun approve(request: ApprovalRequest, voiceModelAsks: Boolean = false): ApprovalDecision {
+  private suspend fun ask(request: ApprovalRequest, voiceModelAsks: Boolean): ApprovalDecision {
     update {
       it.copy(
         phase = AssistantPhase.APPROVAL,
-        approval = ApprovalUi(request.content.card, request.level, listening = false, realtime = voiceModelAsks),
+        approval = ApprovalUi(request.content.card, request.level, listening = false, realtime = voiceModelAsks, id = ids.getAndIncrement()),
       )
     }
     val tapped = CompletableDeferred<Boolean>().also { pendingApproval = it }
@@ -789,6 +879,11 @@ constructor(
       update { it.copy(approval = null, phase = AssistantPhase.THINKING) }
     }
   }
+
+  private suspend fun approve(request: ApprovalRequest, voiceModelAsks: Boolean = false): ApprovalDecision =
+    ask(request, voiceModelAsks).also { decision ->
+      update { it.copy(answer = ApprovalAnswer(ids.getAndIncrement(), decision is ApprovalDecision.Approved)) }
+    }
 
   /**
    * The strict voice rule: a clean affirmative plus silence approves; anything
@@ -1033,7 +1128,16 @@ constructor(
     override suspend fun awaitSpeechIdle() = speech.awaitIdle()
 
     override fun onToolStarted(tool: AssistantTool, call: ValidatedCall) {
-      update { it.copy(workingLabel = tool.metadata.progressPhrase?.removeSuffix(".")?.plus("…")) }
+      update {
+        it.copy(
+          workingLabel = tool.metadata.progressPhrase?.removeSuffix(".")?.plus("…"),
+          tool = ToolCue(ids.getAndIncrement(), tool.metadata.id, ToolCue.Status.RUNNING),
+        )
+      }
+    }
+
+    override fun onToolOutcome(tool: AssistantTool, outcome: ToolOutcome) {
+      update { s -> s.tool?.let { s.copy(tool = toolCue(it.id, tool, outcome)) } ?: s }
     }
 
     override fun onToolFinished(tool: AssistantTool) {
@@ -1103,9 +1207,9 @@ constructor(
       }
   }
 
-  private suspend fun deliverNotice(text: String, detail: String? = null) {
+  private suspend fun deliverNotice(text: String, detail: String? = null, kind: NoticeKind = NoticeKind.OTHER) {
     Log.w(TAG, "notice: $text ${detail.orEmpty()}")
-    update { it.copy(visible = true, notice = text, phase = AssistantPhase.IDLE) }
+    update { it.copy(visible = true, notice = text, noticeKind = kind, phase = AssistantPhase.IDLE) }
     withContext(NonCancellable) { speech.speakAndWait(-1, text) }
   }
 
@@ -1144,6 +1248,19 @@ constructor(
 
   private inline fun update(transform: (OverlayUiState) -> OverlayUiState) = _uiState.update(transform)
 }
+
+/** What a finished tool gives the overlay to react to. */
+internal fun toolCue(id: Long, tool: AssistantTool, outcome: ToolOutcome): ToolCue =
+  when (outcome) {
+    is ToolOutcome.Success ->
+      ToolCue(
+        id,
+        tool.metadata.id,
+        if (tool.metadata.cancellable) ToolCue.Status.DONE else ToolCue.Status.ACTED,
+        outcome.items.firstNotNullOfOrNull { RendererRegistry.render(it.renderPayload) },
+      )
+    is ToolOutcome.Steering -> ToolCue(id, tool.metadata.id, ToolCue.Status.FAILED)
+  }
 
 internal fun cardSummary(card: RenderCard): String =
   when (card) {
