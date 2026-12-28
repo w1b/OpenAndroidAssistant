@@ -101,7 +101,7 @@ dependencies {
   ksp(libs.androidx.room.compiler)
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
-  testImplementation("org.mockito:mockito-core:5.14.2")
+  testImplementation("org.mockito:mockito-core:5.25.0")
   // The scenario bench runs the real tools against fake phone data (app/src/test/…/bench).
   testImplementation("org.robolectric:robolectric:4.17")
 }
