@@ -27,7 +27,7 @@ import org.openandroidassistant.tools.ToolSchema
 
 private const val TAG = "LiveSession"
 private const val LIVE_URL = "wss://api.openai.com/v1/live/sessions"
-const val LIVE_MODEL = "gpt-live-1"
+const val LIVE_MODEL = "gpt-live-1.2"
 /** Mic frames are already 16 kHz mono PCM16, one of GPT-Live's formats, so no resampling. */
 const val LIVE_SAMPLE_RATE = 16_000
 

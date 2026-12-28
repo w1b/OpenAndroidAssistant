@@ -12,6 +12,9 @@ plugins {
   alias(libs.plugins.ksp)
 }
 
+// The only place to change for a release: x.y.z, with y and z below 100.
+val appVersion = "0.1.0"
+
 android {
   namespace = "org.openandroidassistant"
   compileSdk { this.version = release(37) { minorApiLevel = 0 } }
@@ -21,8 +24,8 @@ android {
     // LibreWakeWord's consumer API requires API 33.
     minSdk = 33
     targetSdk = 37
-    versionCode = 1
-    versionName = "0.1.0"
+    versionCode = appVersion.split(".").map(String::toInt).let { (major, minor, patch) -> major * 10_000 + minor * 100 + patch }
+    versionName = appVersion
 
     // -Poaa.abi=arm64-v8a builds for one ABI only: a much smaller APK for testing on a phone.
     val abi = project.findProperty("oaa.abi") as String?
@@ -52,7 +55,8 @@ android {
   buildTypes {
     release {
       isMinifyEnabled = false
-      signingConfig = signingConfigs.getByName("debug")
+      // Published APKs are built unsigned on GitHub and signed by scripts/release.sh.
+      signingConfig = if (project.hasProperty("oaa.unsigned")) null else signingConfigs.getByName("debug")
     }
   }
   compileOptions {

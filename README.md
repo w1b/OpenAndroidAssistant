@@ -113,4 +113,15 @@ GPT-Live 1.2 is full realtime voice, so you can talk over him and change your mi
 
 you need android 13 or newer, and a reasonably fast phone if you want to run the model on it (it's optimized for Pixels).
 
+<details><summary>check that the apk is really mine</summary>
+
+compare it with this in [AppVerifier](https://github.com/soupslurpr/AppVerifier):
+
+```
+org.openandroidassistant.app
+F4:4A:7F:2E:AE:F5:C4:7C:C8:35:D5:F9:C8:D7:81:42:56:2A:EB:09:0A:77:38:13:4C:B2:48:FD:83:F7:1D:1F
+```
+
+</details>
+
 <sub>[AGPL-3.0](LICENSE) · [third party stuff](THIRD_PARTY_NOTICES) · screenshots stuff: map from [Organic Maps](https://organicmaps.app), © OpenStreetMap contributors, and pages from Wikipedia, Wikibooks and Wikivoyage, CC BY-SA</sub>
