@@ -143,6 +143,8 @@ message AssistantSettings {
   bool openrouter_model_native_search = 25;
   string openrouter_model_name = 26;
   bool openrouter_model_info_cached = 27;
+  // Send a transcript even to a model that accepts audio.
+  bool openrouter_transcript_only = 36;
   // The on-device model hears the user directly instead of reading a transcript. Experimental.
   bool local_hearing = 29;
 
@@ -196,6 +198,8 @@ message AssistantSettings {
   float tts_playback_speed = 85;
   // KittenTTS voice name. Empty: Hugo.
   string kitten_tts_voice = 86;
+  // Voice name in the Android text-to-speech engine. Empty: the engine's own choice.
+  string tts_voice = 88;
   // Inverted so the zero value keeps the reply lighting up in sync with speech.
   bool speech_highlighting_disabled = 87;
 

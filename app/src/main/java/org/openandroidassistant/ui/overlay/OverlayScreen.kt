@@ -138,7 +138,10 @@ import org.openandroidassistant.ui.yap.yapCue
 
 /** Room above Yap's head before anything he says or shows. */
 private val HEADROOM = 26.dp
-private val FADE = 175.dp
+/** The fade starts this far above what he shows, and is solid when it gets there: the app behind has text too. */
+private val FADE = 184.dp
+/** Always between what you're saying and what's above it. */
+private val LIFT_GAP = 8.dp
 private const val FPS = 60
 private const val SLEEPING_FPS = 15
 /** An approval's buttons are disabled for this long after the card appears. */
@@ -291,7 +294,7 @@ fun OverlayScreen(controller: ConversationController, hopFrom: Offset?, onDismis
     var heardHeight by remember { mutableStateOf(0.dp) }
     val approving = state.approval != null
     // What's on screen makes room for what you're saying: it may be what you're answering.
-    val lift by animateDpAsState(if (heardHeight > 0.dp) heardHeight + 18.dp else 0.dp, spring(dampingRatio = 0.85f, stiffness = 380f), label = "lift")
+    val lift by animateDpAsState(if (heardHeight > 0.dp) heardHeight + LIFT_GAP + 12.dp else 0.dp, spring(dampingRatio = 1f, stiffness = 700f), label = "lift")
     val contentTop =
       when {
         approving -> approvalTop?.let { it.dp - 44.dp } ?: (height - zone)
@@ -333,7 +336,11 @@ fun OverlayScreen(controller: ConversationController, hopFrom: Offset?, onDismis
           else state.liveTranscript.takeIf { state.phase == AssistantPhase.LISTENING }.orEmpty(),
         trail = trail,
         mouthful = mouthful,
+        width = min(maxWidth, 560.dp),
+        maxHeight = (height - zone - topInset) * 0.6f,
         bottom = zone + 4.dp,
+        room = { if (listHeight > 0.dp) with(density) { (lift - LIFT_GAP).toPx() } else Float.MAX_VALUE },
+        calm = stage.calm,
         mouth = {
           stage.frame
           with(density) { Offset(stage.body.mouthX.dp.toPx(), stage.body.mouthY.dp.toPx()) }
@@ -424,7 +431,7 @@ private fun YapCanvas(stage: YapStage, layer: YapLayer, modifier: Modifier) {
 /** A long, soft gradient; solid by the time anything has to be readable on it. */
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawFade(color: Color, top: Float, alpha: Float) {
   if (alpha <= 0f) return
-  val length = 270.dp.toPx()
+  val length = 196.dp.toPx()
   val stops = arrayOf(0f to 0f, 0.13f to 0.07f, 0.28f to 0.26f, 0.44f to 0.55f, 0.59f to 0.8f, 0.79f to 0.95f, 1f to 1f)
   drawRect(
     Brush.verticalGradient(*Array(stops.size) { stops[it].first to color.copy(alpha = stops[it].second * alpha) }, startY = top, endY = top + length),

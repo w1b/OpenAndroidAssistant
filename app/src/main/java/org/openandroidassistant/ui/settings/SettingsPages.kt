@@ -4,10 +4,14 @@
  */
 package org.openandroidassistant.ui.settings
 
+import android.speech.tts.Voice
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Face
@@ -18,12 +22,15 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Widgets
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +39,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import java.util.Locale
+import org.openandroidassistant.audio.KITTEN_TTS_VOICES
+import org.openandroidassistant.data.settings.effectiveKittenTtsVoice
 import org.openandroidassistant.BuildConfig
 import org.openandroidassistant.data.model.DownloadState
 import org.openandroidassistant.data.settings.Secret
@@ -50,6 +60,7 @@ import org.openandroidassistant.data.settings.effectiveTtsProvider
 import org.openandroidassistant.data.settings.instanceUrlProblem
 import org.openandroidassistant.data.settings.openRouterAcceptsAudio
 import org.openandroidassistant.data.settings.openRouterHasNativeSearch
+import org.openandroidassistant.data.settings.openRouterHears
 import org.openandroidassistant.proto.MessageWording
 import org.openandroidassistant.proto.HistoryMode
 import org.openandroidassistant.proto.ModelProvider
@@ -125,8 +136,15 @@ fun ModelSettings(vm: SettingsViewModel, onBack: () -> Unit, openPicker: () -> U
         SectionHeader("OpenRouter")
         SecretRow("API key", secrets[Secret.OPENROUTER_KEY], help = "From openrouter.ai/keys.") { vm.setSecret(Secret.OPENROUTER_KEY, it) }
         val name = s.openrouterModelName.ifBlank { s.openrouterModel.ifBlank { SettingsDefaults.OPENROUTER_MODEL_NAME } }
-        val hears = if (s.openRouterAcceptsAudio) "Understands audio natively" else "Uses speech transcription"
+        val hears = if (s.openRouterHears) "Understands audio natively" else "Uses speech transcription"
         NavRow("Model", "$name · $hears", onClick = openPicker)
+        if (s.openRouterAcceptsAudio) {
+          SwitchRow(
+            "Send it a transcript instead",
+            "If you'd rather, for some reason. This model can hear you itself, which avoids speech-recognition mistakes. With a transcript, your voice stays on your phone.",
+            s.openrouterTranscriptOnly,
+          ) { v -> vm.update { it.setOpenrouterTranscriptOnly(v) } }
+        }
         ReasoningChoice(s.openrouterReasoning.ifBlank { SettingsDefaults.OPENROUTER_REASONING }) { r -> vm.update { it.setOpenrouterReasoning(r) } }
       }
       ModelProvider.PROVIDER_OPENAI,
@@ -387,10 +405,21 @@ fun SpeechSettings(vm: SettingsViewModel, onBack: () -> Unit) {
         Choice(TtsProviderType.TTS_PROVIDER_KITTEN_NANO, "KittenTTS", "A more natural voice that runs on your phone, English only"),
       ),
       s.effectiveTtsProvider,
-    ) { p -> vm.update { it.setTtsProvider(p) } }
+    ) { p -> vm.chooseVoice { it.setTtsProvider(p) } }
+    val engines by vm.engines.collectAsState()
+    val voices by vm.voices.collectAsState()
+    val check by vm.voiceCheck.collectAsState()
+    LaunchedEffect(s.effectiveTtsProvider) { vm.loadVoices() }
+    check?.let { Text(it.text, color = if (it.problem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) }
     if (s.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
       if (kitten !is DownloadState.Installed) Explanation("Until it's downloaded, the assistant uses Android text-to-speech.")
       DownloadRow(kitten, downloadLabel = "Download KittenTTS (82 MB)", installedText = "KittenTTS is downloaded.") { vm.download("kitten") }
+      if (kitten is DownloadState.Installed) {
+        VoiceRow(s.effectiveKittenTtsVoice, KITTEN_TTS_VOICES.keys.map { it to it }) { v -> vm.chooseVoice { it.setKittenTtsVoice(v) } }
+      }
+    } else {
+      if (engines.size > 1) PickRow("Engine", vm.engineInUse(s).orEmpty(), engines.toList()) { e -> vm.chooseVoice { it.setTtsEngine(e).clearTtsVoice() } }
+      if (voices.size > 1) VoiceRow(s.ttsVoice.takeIf { v -> voices.any { it.name == v } }.orEmpty(), listOf("" to "The engine's choice") + voiceNames(voices)) { v -> vm.chooseVoice { it.setTtsVoice(v) } }
     }
     SectionHeader("Speed")
     val speed = s.effectiveTtsPlaybackSpeed
@@ -400,6 +429,36 @@ fun SpeechSettings(vm: SettingsViewModel, onBack: () -> Unit) {
     SectionHeader("Speech recognition")
     Explanation("Runs on your phone. It hears your yes or no for approvals, and turns what you say into text for models that use speech transcription, and for your history.")
     DownloadRow(stt, downloadLabel = "Download (671 MB)", installedText = "Downloaded.") { vm.download("stt") }
+  }
+}
+
+@Composable
+private fun VoiceRow(selected: String, voices: List<Pair<String, String>>, onSelect: (String) -> Unit) = PickRow("Voice", selected, voices, "Pick one to hear it.", onSelect)
+
+/** A setting whose choices open in a dialog, which stays open so they can be tried one after another. */
+@Composable
+private fun PickRow(title: String, selected: String, choices: List<Pair<String, String>>, help: String? = null, onSelect: (String) -> Unit) {
+  var open by remember { mutableStateOf(false) }
+  NavRow(title, choices.firstOrNull { it.first == selected }?.second ?: selected) { open = true }
+  if (!open) return
+  AlertDialog(
+    onDismissRequest = { open = false },
+    title = { Text(title) },
+    text = {
+      Column(Modifier.verticalScroll(rememberScrollState())) {
+        help?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 8.dp)) }
+        ChoiceGroup(choices.map { Choice(it.first, it.second) }, selected, onSelect)
+      }
+    },
+    confirmButton = { TextButton(onClick = { open = false }) { Text("Done") } },
+  )
+}
+
+/** Engines name voices for programs ("en-us-x-iol-local"), so number them by accent; the name tells them apart if nothing else does. */
+internal fun voiceNames(voices: List<Voice>): List<Pair<String, String>> {
+  val byAccent = voices.groupBy { it.locale.getDisplayName(Locale.getDefault()) }
+  return byAccent.flatMap { (accent, list) ->
+    list.mapIndexed { i, v -> v.name to accent + (if (list.size > 1) " ${i + 1}" else "") + if (v.isNetworkConnectionRequired) " (needs internet)" else "" }
   }
 }
 

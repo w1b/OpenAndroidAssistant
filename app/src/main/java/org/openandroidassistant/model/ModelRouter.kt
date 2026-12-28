@@ -7,7 +7,10 @@ package org.openandroidassistant.model
 import android.util.Log
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.openandroidassistant.data.settings.Secret
@@ -19,8 +22,9 @@ import org.openandroidassistant.data.settings.effectiveOpenAiReasoning
 import org.openandroidassistant.data.settings.effectiveOpenRouterModel
 import org.openandroidassistant.data.settings.effectiveOpenRouterReasoning
 import org.openandroidassistant.data.settings.effectiveProvider
-import org.openandroidassistant.data.settings.openRouterAcceptsAudio
 import org.openandroidassistant.data.settings.openRouterHasNativeSearch
+import org.openandroidassistant.data.settings.openRouterHears
+import org.openandroidassistant.data.settings.openRouterInfoKnown
 import org.openandroidassistant.proto.AssistantSettings
 import org.openandroidassistant.proto.ModelProvider
 
@@ -45,6 +49,38 @@ constructor(
   private val secrets: SecretStore,
   val local: OmniChatModel,
 ) {
+  /** Lookups finish even when the screen that asked for them is gone. */
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  init {
+    scope.launch {
+      val s = settings.current()
+      val model = s.effectiveOpenRouterModel
+      if (s.effectiveProvider == ModelProvider.PROVIDER_OPENROUTER && model != SettingsDefaults.OPENROUTER_MODEL && !s.openRouterInfoKnown) refreshOpenRouterInfo(model)
+    }
+  }
+
+  /** Switches to a model from the list. What the list says about it counts at once; only native web search needs a lookup. */
+  fun selectOpenRouterModel(info: OpenRouterModelInfo) {
+    scope.launch {
+      settings.update { it.setInfo(info) }
+      val native =
+        runCatching {
+            sharedHttpClient.newCall(Request.Builder().url(OpenRouterCatalog.endpointsUrl(info.id)).build()).execute().use { OpenRouterCatalog.parseNativeWebSearch(it.body.string()) }
+          }
+          .onFailure { Log.w(TAG, "native search lookup failed", it) }
+          .getOrDefault(false)
+      settings.update { if (it.openrouterModel == info.id) it.setOpenrouterModelNativeSearch(native) }
+    }
+  }
+
+  private fun AssistantSettings.Builder.setInfo(info: OpenRouterModelInfo) =
+    setOpenrouterModel(info.id)
+      .setOpenrouterModelName(info.name)
+      .setOpenrouterModelAcceptsAudio(info.acceptsAudio)
+      .setOpenrouterModelNativeSearch(info.hasNativeWebSearch)
+      .setOpenrouterModelInfoCached(true)
+
   fun providerName(provider: ModelProvider): String =
     when (provider) {
       ModelProvider.PROVIDER_LOCAL -> "the on-device model"
@@ -82,7 +118,7 @@ constructor(
     val name =
       if (id == SettingsDefaults.OPENROUTER_MODEL) SettingsDefaults.OPENROUTER_MODEL_NAME
       else s.openrouterModelName.ifBlank { id }
-    return OpenRouterModelInfo(id, name, s.openRouterAcceptsAudio, supportsTools = true, supportsReasoning = true, hasNativeWebSearch = s.openRouterHasNativeSearch)
+    return OpenRouterModelInfo(id, name, s.openRouterHears, supportsTools = true, supportsReasoning = true, hasNativeWebSearch = s.openRouterHasNativeSearch)
   }
 
   /**
@@ -102,13 +138,7 @@ constructor(
               OpenRouterCatalog.parseNativeWebSearch(it.body.string())
             }
           base.copy(hasNativeWebSearch = native).also { info ->
-            settings.update {
-              it.setOpenrouterModel(modelId)
-                .setOpenrouterModelName(info.name)
-                .setOpenrouterModelAcceptsAudio(info.acceptsAudio)
-                .setOpenrouterModelNativeSearch(info.hasNativeWebSearch)
-                .setOpenrouterModelInfoCached(true)
-            }
+            settings.update { it.setInfo(info) }
           }
         }
         .onFailure { Log.w(TAG, "OpenRouter lookup failed", it) }

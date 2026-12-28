@@ -72,7 +72,7 @@ android {
 }
 
 dependencies {
-  implementation(libs.librewakeword.client)
+  implementation(libs.librewakeword.sdk)
   implementation(libs.okhttp)
   implementation(libs.commons.compress)
 

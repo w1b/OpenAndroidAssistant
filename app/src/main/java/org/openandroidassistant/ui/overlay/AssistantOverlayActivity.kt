@@ -149,7 +149,7 @@ class AssistantOverlayActivity : ComponentActivity() {
 
     fun intent(context: Context, source: TriggerSource): Intent =
       Intent(context, AssistantOverlayActivity::class.java)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         .putExtra(EXTRA_SOURCE, source.name)
 
     /** [from]: the middle of the button that opens it, in window pixels. */

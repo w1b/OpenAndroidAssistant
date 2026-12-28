@@ -38,8 +38,8 @@ fun yapCue(state: OverlayUiState, speaking: Boolean): YapCue {
     state.notice != null -> YapCue(YapMood.WORRIED, YapProp.PLUG.takeIf { state.noticeKind == NoticeKind.UNREACHABLE })
     speaking || state.phase == AssistantPhase.SPEAKING -> YapCue(YapMood.TALKING, prop, shades)
     state.phase == AssistantPhase.THINKING -> if (prop != null) YapCue(YapMood.BUSY, prop, shades) else YapCue(YapMood.THINKING, shades = shades)
-    // Your turn: he holds out the mic, because tapping him talks.
-    else -> YapCue(YapMood.IDLE, YapProp.MIC, shades)
+    // Done: empty hands. He isn't listening until you tap him.
+    else -> YapCue(YapMood.IDLE, shades = shades)
   }
 }
 

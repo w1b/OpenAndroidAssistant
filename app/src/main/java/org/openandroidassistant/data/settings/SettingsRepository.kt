@@ -118,7 +118,7 @@ val AssistantSettings.effectiveContinueWithinMs: Long
     else SettingsDefaults.CONTINUE_WITHIN_MINUTES) * 60_000L
 
 /** OpenRouter's facts about the chosen model; the default model's are known without a lookup. */
-private val AssistantSettings.openRouterInfoKnown: Boolean
+internal val AssistantSettings.openRouterInfoKnown: Boolean
   get() = openrouterModelInfoCached && openrouterModel == effectiveOpenRouterModel
 
 val AssistantSettings.openRouterHasNativeSearch: Boolean
@@ -126,6 +126,10 @@ val AssistantSettings.openRouterHasNativeSearch: Boolean
 
 val AssistantSettings.openRouterAcceptsAudio: Boolean
   get() = if (openRouterInfoKnown) openrouterModelAcceptsAudio else effectiveOpenRouterModel == SettingsDefaults.OPENROUTER_MODEL
+
+/** The model gets your voice itself, unless you'd rather it didn't. */
+val AssistantSettings.openRouterHears: Boolean
+  get() = openRouterAcceptsAudio && !openrouterTranscriptOnly
 
 /**
  * The web search mode for the active provider. The default is native search where the provider

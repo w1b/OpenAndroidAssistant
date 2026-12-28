@@ -89,7 +89,8 @@ class YapCueTest {
     assertEquals(YapCue(YapMood.BUSY, YapProp.LENS), cue(OverlayUiState(phase = AssistantPhase.THINKING, tool = ToolCue(1, "web_search", ToolCue.Status.RUNNING))))
     // The highlighting setting can be off: then only the sound says he's talking.
     assertEquals(YapMood.TALKING, cue(OverlayUiState(phase = AssistantPhase.THINKING), speaking = true).mood)
-    assertEquals(YapCue(YapMood.IDLE, YapProp.MIC), cue(OverlayUiState(phase = AssistantPhase.IDLE)))
+    // A microphone here looked like he was still listening.
+    assertEquals(YapCue(YapMood.IDLE), cue(OverlayUiState(phase = AssistantPhase.IDLE)))
   }
 
   @Test

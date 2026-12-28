@@ -56,6 +56,10 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- Without this Android hides every speech engine but the default from the app. -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <intent>
             <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
         </intent>
@@ -93,9 +97,11 @@
             </intent-filter>
         </activity>
 
-        <!-- The assistant overlay: translucent, above-keyguard, off the recents list. -->
+        <!-- The assistant overlay: translucent, above-keyguard, off the recents list. In a task of its own (as are
+             the other translucent ones), or opening it would bring the whole app to the front behind it. -->
         <activity
             android:name=".ui.overlay.AssistantOverlayActivity"
+            android:taskAffinity="org.openandroidassistant.overlay"
             android:exported="false"
             android:theme="@style/Theme.Oaa.Overlay"
             android:showWhenLocked="true"
@@ -108,6 +114,7 @@
         <!-- Asks to unlock when a tool isn't allowed on the lock screen. -->
         <activity
             android:name=".orchestrator.KeyguardGateActivity"
+            android:taskAffinity="org.openandroidassistant.overlay"
             android:exported="false"
             android:theme="@style/Theme.Oaa.Overlay"
             android:showWhenLocked="true"
@@ -117,6 +124,7 @@
         <!-- Voice-command / assist entry point (also the LibreWakeWord activity integration). -->
         <activity
             android:name=".trigger.VoiceCommandActivity"
+            android:taskAffinity="org.openandroidassistant.overlay"
             android:exported="true"
             android:theme="@style/Theme.Oaa.Overlay"
             android:excludeFromRecents="true"
@@ -161,7 +169,7 @@
 
         <!-- LibreWakeWord's fixed microphone-handoff service (must be in the same process). -->
         <service
-            android:name="org.librewakeword.client.MicrophoneHandoffService"
+            android:name="org.librewakeword.sdk.MicrophoneHandoffService"
             android:exported="true"
             android:foregroundServiceType="microphone"
             android:permission="org.librewakeword.permission.BIND_CONSUMER"

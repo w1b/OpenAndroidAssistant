@@ -70,7 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import org.librewakeword.client.RequestWakewordAccess
+import org.librewakeword.sdk.RequestWakewordAccess
 import org.openandroidassistant.data.settings.allowedWhenLocked
 import org.openandroidassistant.data.settings.approvalLevel
 import org.openandroidassistant.data.settings.effectiveLocationMode

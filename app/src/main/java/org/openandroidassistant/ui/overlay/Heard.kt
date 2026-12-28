@@ -14,8 +14,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -86,16 +90,23 @@ class Mouthful(val id: Long, val text: String?, val bars: List<Float>) {
 /**
  * What the assistant hears: the live transcript, or the shape of your voice. When the turn ends
  * it's a [mouthful], and flies into Yap's mouth piece by piece.
+ *
+ * [room]: how much space above [bottom] is clear of what's already on screen, in pixels. That
+ * moves up out of the way, and nothing is drawn where it hasn't left yet.
  */
 @Composable
 fun Heard(
   transcript: String,
   trail: SoundTrail,
   mouthful: Mouthful?,
+  width: Dp,
+  maxHeight: Dp,
   bottom: Dp,
+  room: () -> Float,
   mouth: () -> Offset,
   onHeight: (Dp) -> Unit,
   onEaten: () -> Unit,
+  calm: Boolean,
   modifier: Modifier = Modifier,
 ) {
   // Room for every word of a request, so they're measured once and not on every frame.
@@ -109,8 +120,35 @@ fun Heard(
     eating.animateTo(mouthful.durationMs.toFloat(), tween(mouthful.durationMs, easing = LinearEasing))
     onEaten()
   }
-  val text = mouthful?.text ?: transcript.takeIf { mouthful == null }.orEmpty()
+  val text = if (mouthful != null) mouthful.text.orEmpty() else transcript
   val style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center, color = color, lineBreak = LineBreak.Heading)
+  // One layout for drawing it and for making room for it.
+  val layout =
+    remember(text, style, width, maxHeight, density) {
+      if (text.isBlank()) null else with(density) { measurer.fit(text, style, (width - 48.dp).roundToPx(), maxHeight.roundToPx()) }
+    }
+  val live = remember(calm) { LiveWords(calm) }
+  var frame by remember { mutableLongStateOf(0L) }
+  remember(layout) { live.update(layout) }
+  LaunchedEffect(layout) {
+    var last = 0L
+    do {
+      val moving = withFrameNanos { now ->
+        val more = live.step(if (last == 0L) 0.016f else (now - last) / 1e9f)
+        last = now
+        frame = now
+        more
+      }
+    } while (moving)
+  }
+  val height =
+    when {
+      layout != null -> with(density) { layout.size.height.toDp() }
+      trail.bars.isNotEmpty() || mouthful != null -> TRAIL_HEIGHT
+      else -> 0.dp
+    }
+  SideEffect { onHeight(height) }
+
   Canvas(
     modifier.fillMaxSize().semantics {
       if (text.isNotEmpty()) contentDescription = text
@@ -119,22 +157,45 @@ fun Heard(
     val base = size.height - bottom.toPx()
     // Follows him every frame, so only look while there's something to eat.
     val to = if (mouthful != null) mouth() else Offset.Zero
-    if (text.isNotEmpty()) {
-      val layout = measurer.fit(text, style, (size.width - 48.dp.toPx()).toInt(), (base * 0.6f).toInt())
-      val origin = Offset((size.width - layout.size.width) / 2, base - layout.size.height)
-      if (mouthful == null) drawText(layout, topLeft = origin) else eatWords(mouthful, eating.value, layout, measurer, origin, to)
+    if (layout != null && mouthful != null) {
+      eatWords(mouthful, eating.value, layout, measurer, Offset((size.width - layout.size.width) / 2, base - layout.size.height), to)
+    } else if (layout != null) {
+      frame
+      drawWords(live, measurer, layout.layoutInput.style, base, room())
     } else {
-      drawTrail(mouthful?.bars ?: trail.bars, base - 26.dp.toPx(), accent, mouthful, eating.value, to)
+      drawTrail(mouthful?.bars ?: trail.bars, base - TRAIL_HEIGHT.toPx() / 2, accent, mouthful, eating.value, to, if (mouthful == null) room() else Float.MAX_VALUE)
     }
   }
-  SideEffect {
-    onHeight(
-      when {
-        text.isNotEmpty() -> with(density) { (measurer.fit(text, style, 1_000, 2_000).size.height).toDp() }
-        trail.bars.isNotEmpty() || mouthful != null -> 52.dp
-        else -> 0.dp
-      }
-    )
+}
+
+private val TRAIL_HEIGHT = 52.dp
+
+/** Gives every word its place in [layout], which may start partway through a long transcript. */
+private fun LiveWords.update(layout: TextLayoutResult?) {
+  if (layout == null) return update(emptyList()) { LiveWords.Place(0f, 0f, 0) }
+  val matches = Regex("\\S+").findAll(layout.layoutInput.text.text).toList()
+  update(matches.map { it.value.removePrefix("…") }) { i ->
+    val range = matches[i].range
+    val first = layout.getBoundingBox(range.first)
+    val last = layout.getBoundingBox(range.last)
+    LiveWords.Place((first.left + last.right) / 2 - layout.size.width / 2f, (first.top + first.bottom) / 2 - layout.size.height, layout.getLineForOffset(range.first))
+  }
+}
+
+private fun DrawScope.drawWords(live: LiveWords, measurer: TextMeasurer, style: TextStyle, base: Float, room: Float) {
+  for (word in live.words) {
+    val piece = measurer.measure(word.text, style)
+    val clear = ((room + word.y - piece.size.height / 2f) / 8.dp.toPx() + 1f).coerceIn(0f, 1f)
+    val alpha = clear * (word.grown * 1.7f).coerceIn(0f, 1f)
+    if (alpha <= 0f) continue
+    val rise = 10.dp.toPx() * (1 - word.grown)
+    withTransform({
+      translate(size.width / 2 + word.x, base + word.y + rise)
+      val s = 0.72f + 0.28f * word.grown
+      scale(s, s, Offset.Zero)
+    }) {
+      drawText(piece, topLeft = Offset(-piece.size.width / 2f, -piece.size.height / 2f), alpha = alpha)
+    }
   }
 }
 
@@ -161,7 +222,9 @@ private fun DrawScope.eatWords(food: Mouthful, time: Float, layout: TextLayoutRe
   }
 }
 
-private fun DrawScope.drawTrail(bars: List<Float>, y: Float, color: Color, food: Mouthful?, time: Float, mouth: Offset) {
+private fun DrawScope.drawTrail(bars: List<Float>, y: Float, color: Color, food: Mouthful?, time: Float, mouth: Offset, room: Float) {
+  val clear = ((room - TRAIL_HEIGHT.toPx()) / 8.dp.toPx() + 1f).coerceIn(0f, 1f)
+  if (clear <= 0f) return
   val gap = min(7.dp.toPx(), (size.width - 48.dp.toPx()) / TRAIL_BARS)
   val width = gap * 0.6f
   val left = size.width / 2 - (bars.size - 1) * gap / 2
@@ -170,7 +233,7 @@ private fun DrawScope.drawTrail(bars: List<Float>, y: Float, color: Color, food:
     val half = max(width / 2, level * level * 25.dp.toPx())
     val at = Offset(left + i * gap, y)
     if (food == null) {
-      drawLine(color, at - Offset(0f, half), at + Offset(0f, half), width, StrokeCap.Round)
+      drawLine(color, at - Offset(0f, half), at + Offset(0f, half), width, StrokeCap.Round, alpha = clear)
     } else {
       val t = ((time - i * food.stagger) / FLY_MS).coerceIn(0f, 1f)
       if (t < 1f) fly(at, mouth, t) { drawLine(color, Offset(0f, -half), Offset(0f, half), width, StrokeCap.Round) }

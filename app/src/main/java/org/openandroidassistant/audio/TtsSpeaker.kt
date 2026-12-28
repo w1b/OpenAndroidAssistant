@@ -11,6 +11,7 @@ import android.media.AudioTrack
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -161,9 +162,49 @@ constructor(
     stopGeneration.incrementAndGet()
   }
 
+  /** The speech engines installed on the phone: package to name, the phone's default first. */
+  fun androidEngines(): Map<String, String> {
+    val pm = context.packageManager
+    val default = android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.TTS_DEFAULT_SYNTH)
+    return pm.queryIntentServices(android.content.Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0)
+      .map { it.serviceInfo.packageName to it.loadLabel(pm).toString() }
+      .sortedByDescending { it.first == default }
+      .toMap()
+  }
+
+  /** The engine in use: the chosen one or the phone's default, but only if it's really there. A phone can keep an uninstalled engine as its default. */
+  fun androidEngine(settings: AssistantSettings): String? = androidEngines().keys.let { installed -> settings.ttsEngine.takeIf { it in installed } ?: installed.firstOrNull() }
+
+  /** The voices of the engine in use, for the language it speaks. */
+  suspend fun androidVoices(): List<Voice> {
+    val settings = settingsRepository.current()
+    val engine = ensureAndroidTts(settings) ?: return emptyList()
+    val language = locale(settings).language
+    return runCatching { engine.voices.orEmpty() }.getOrDefault(emptySet())
+      .filter { it.locale.language == language || it.locale.isO3() == locale(settings).isO3() }
+      .filterNot { TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED in it.features.orEmpty() }
+      .sortedWith(compareBy({ it.isNetworkConnectionRequired }, { it.locale.country != locale(settings).country }, { it.name }))
+  }
+
+  private fun Locale.isO3() = runCatching { isO3Language }.getOrDefault("")
+
+  /** Says [text] with the chosen voice and no fallback. False: that voice doesn't work. */
+  suspend fun trySample(text: String): Boolean {
+    val settings = settingsRepository.current()
+    unavailableEngineKey = null
+    val audio =
+      synthMutex.withLock {
+        if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) kittenTts.synthesize(text, settings.effectiveKittenTtsVoice, settings.effectiveTtsPlaybackSpeed)
+        else synthesizeWithAndroid(text, settings)
+      } ?: return false
+    fadeOut()
+    play(audio.trimmedForSpeech())
+    return true
+  }
+
   private suspend fun ensureAndroidTts(settings: AssistantSettings): TextToSpeech? =
     mutex.withLock {
-      val wantEngine = settings.ttsEngine.ifEmpty { null }
+      val wantEngine = androidEngine(settings)
       val wantEngineKey = wantEngine ?: "<system-default>"
       if (unavailableEngineKey == wantEngineKey) return null
       val existing = tts
@@ -197,16 +238,17 @@ constructor(
     }
 
   private fun configureAndroidTts(engine: TextToSpeech, settings: AssistantSettings) {
-    val locale =
-      if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
-        Locale.US // English fallback while the Kitten model is unavailable.
-      } else {
-        settings.ttsLanguage.takeIf { it.isNotEmpty() }?.let(Locale::forLanguageTag)
-          ?: Locale.getDefault()
-      }
-    engine.language = locale
+    engine.language = locale(settings)
+    settings.ttsVoice.takeIf { it.isNotEmpty() }?.let { name -> runCatching { engine.voices.orEmpty() }.getOrDefault(emptySet()).firstOrNull { it.name == name } }?.let { engine.voice = it }
     engine.setSpeechRate(settings.effectiveTtsPlaybackSpeed)
   }
+
+  private fun locale(settings: AssistantSettings): Locale =
+    if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
+      Locale.US // English fallback while the Kitten model is unavailable.
+    } else {
+      settings.ttsLanguage.takeIf { it.isNotEmpty() }?.let(Locale::forLanguageTag) ?: Locale.getDefault()
+    }
 
   private suspend fun synthesize(text: String, settings: AssistantSettings): Pcm16Audio? {
     if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {

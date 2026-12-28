@@ -20,9 +20,6 @@ pluginManagement {
 dependencyResolutionManagement {
   repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
   repositories {
-    // LibreWakeWord's client SDK isn't hosted yet: publish it from a LibreWakeWord checkout with
-    // ./gradlew :client:publishReleasePublicationToMavenLocal
-    mavenLocal()
     google()
     mavenCentral()
     // sherpa-onnx publishes its Android AAR on GitHub Releases rather than Maven Central.

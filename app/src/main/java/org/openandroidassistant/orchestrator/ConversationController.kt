@@ -333,6 +333,20 @@ constructor(
   /** Debug builds: shows a fixed overlay state for screenshots. */
   fun debugPreview(name: String) {
     if (!BuildConfig.DEBUG) return
+    if (name == "dictating" || name == "humming") {
+      // After a question with cards on screen: words arrive and get corrected, or a waveform builds up.
+      debugPreview("answering")
+      val heard = listOf("", "The", "The won", "The one from", "The one from work", "The one from work not", "The one from work, not the", "The one from work, not the won", "The one from work, not the one I", "The one from work, not the one I play tennis with", "The one from work, not the one I play tennis with on", "The one from work, not the one I play tennis with on Thursdays, and tell him", "The one from work, not the one I play tennis with on Thursdays, and tell him sorry")
+      update { it.copy(liveTranscript = "", micLevel = 0f, modelKind = if (name == "humming") ModelKind.AUDIO_IN else ModelKind.TEXT_ONLY) }
+      scope.launch {
+        delay(1_500)
+        for ((i, text) in heard.withIndex()) {
+          update { it.copy(liveTranscript = if (name == "humming") "" else text, micLevel = 0.02f + 0.05f * (i % 3)) }
+          delay(320)
+        }
+      }
+      return
+    }
     val weather =
       RenderCard.Weather(
         "London, England", "cloudy", "52°", "61°", "48°", "70%",
@@ -706,6 +720,8 @@ constructor(
         return openConversation(local, router.providerName(org.openandroidassistant.proto.ModelProvider.PROVIDER_LOCAL), c.settings)
       }
       deliverNotice("I can't reach ${c.providerName} right now.", kind = NoticeKind.UNREACHABLE)
+    } else if ("HTTP 402" in error.message) {
+      deliverNotice("There isn't enough credit on your ${c.providerName} account for this model.", detail = error.message)
     } else {
       deliverNotice("Something went wrong with ${c.providerName}.", detail = error.message)
     }

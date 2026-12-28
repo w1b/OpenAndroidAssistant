@@ -154,6 +154,10 @@ class YapActor(private val calm: Boolean = false, private val random: Random = R
     values[i + 4] = 1f
   }
 
+  /** Closed eyes are drawn as arcs, so they start off to the side: there's no lid left to blink. */
+  private val eyesOpen: Boolean
+    get() = goal[Joint.EYE_X0] == 0f && abs(current[Joint.EYE_X0]) < 1.5f
+
   /** The live layer: breathing, blinking, talking, hearing. */
   private fun dress(dt: Float) {
     shown.set(current)
@@ -163,7 +167,7 @@ class YapActor(private val calm: Boolean = false, private val random: Random = R
         nextBlink = time + if (random.nextFloat() < 0.2f) 0.28f else 1.8f + random.nextFloat() * 2.8f
       }
       val blink = (time - blinkAt) / 0.15f
-      if (blink in 0f..1f) {
+      if (blink in 0f..1f && eyesOpen) {
         val lid = max(0.12f, abs(blink * 2 - 1))
         shown[Joint.EYE_Y0] *= lid
         shown[Joint.EYE_CY] *= lid

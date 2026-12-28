@@ -22,16 +22,9 @@ private fun front(y: Float, size: Float) = Hold(15f, y, 0f, size, floatArrayOf(4
 
 /** What Yap holds. Drawn around the grip at (0,0), about 45 units tall. */
 enum class YapProp(internal val hold: Hold, internal vararg val parts: PropPart) {
-  /** Held out to you when it's your turn: tapping him talks. */
-  MIC(
-    Hold(84f, -34f, 14f, 1.05f, floatArrayOf(84f, -30f, 0f)),
-    PropPart("M-6 -24H6L3.5 9H-3.5Z", YapColors.Blue),
-    PropPart(circle(0f, -36f, 13.5f), YapColors.BlueLight),
-    PropPart("M-8 -44L8 -28M-11 -37L-1 -27M1 -47L11 -37M8 -44L-8 -28M11 -35L1 -25M-1 -47L-11 -37", YapColors.Blue, 2f),
-    PropPart("M-8 -23H8", YapColors.Paper, 5f),
-  ),
   UMBRELLA(
-    Hold(88f, -52f, 0f, 1.2f, floatArrayOf(88f, -48f, 0f)),
+    // Short enough to stay clear of the bubble above.
+    Hold(88f, -44f, 0f, 1.05f, floatArrayOf(88f, -40f, 0f)),
     PropPart("M0 -54V8a6 6 0 0 0 12 0", YapColors.Paper, 4.5f),
     PropPart("M-35 -34C-33 -62 33 -62 35 -34Q29 -41 23.3 -34Q17.5 -41 11.7 -34Q5.8 -41 0 -34Q-5.8 -41 -11.7 -34Q-17.5 -41 -23.3 -34Q-29 -41 -35 -34Z", YapColors.Marks),
     PropPart("M-11.7 -34C-11 -48 -5 -55 0 -55C5 -55 11 -48 11.7 -34Q5.8 -41 0 -34Q-5.8 -41 -11.7 -34Z", YapColors.MarksLight),

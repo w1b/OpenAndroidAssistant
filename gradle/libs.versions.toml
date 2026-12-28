@@ -54,7 +54,7 @@ androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = 
 androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
-librewakeword-client = { group = "org.librewakeword", name = "client", version.ref = "librewakeword" }
+librewakeword-sdk = { group = "io.github.w1b", name = "librewakeword-sdk", version.ref = "librewakeword" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

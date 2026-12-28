@@ -149,7 +149,8 @@ internal fun ConversationStack(
     horizontalAlignment = Alignment.CenterHorizontally,
     modifier =
       modifier.fillMaxWidth()
-        .heightIn(max = if (open) maxHeight else minOf(latestHeight.coerceAtLeast(1.dp) + bottom, maxHeight))
+        // Some air on top, less than the gap to what's earlier, so a bubble popping in isn't cut off.
+        .heightIn(max = if (open) maxHeight else minOf(latestHeight.coerceAtLeast(1.dp) + bottom + 24.dp, maxHeight))
         .graphicsLayer { this.alpha = alpha() }
         // Scrolled back, older things slide out of sight above his head, not behind him.
         .drawWithContent { if (moved) clipRect(bottom = size.height - bottom.toPx() + 6.dp.toPx()) { this@drawWithContent.drawContent() } else drawContent() },
@@ -345,7 +346,7 @@ private fun Modifier.tossedBy(stage: YapStage, key: Any) = composed {
 /** A bubble that grows out of his mouth. */
 private fun Modifier.saidBy(stage: YapStage, key: Any) = composed {
   val grown = remember(key) { Animatable(if (stage.calm) 1f else 0f) }
-  LaunchedEffect(key) { grown.animateTo(1f, spring(dampingRatio = 0.6f, stiffness = 380f)) }
+  LaunchedEffect(key) { grown.animateTo(1f, spring(dampingRatio = 0.74f, stiffness = 380f)) }
   graphicsLayer {
     val g = grown.value
     transformOrigin = TransformOrigin(0.5f, 1f)

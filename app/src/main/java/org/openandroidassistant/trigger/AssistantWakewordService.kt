@@ -7,9 +7,9 @@ package org.openandroidassistant.trigger
 import android.util.Log
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
-import org.librewakeword.client.MicrophoneHandoff
-import org.librewakeword.client.WakewordConsumerService
-import org.librewakeword.client.WakewordEvent
+import org.librewakeword.sdk.MicrophoneHandoff
+import org.librewakeword.sdk.WakewordConsumerService
+import org.librewakeword.sdk.WakewordEvent
 import org.openandroidassistant.audio.AudioBus
 import org.openandroidassistant.orchestrator.TriggerSource
 import org.openandroidassistant.ui.overlay.AssistantOverlayActivity
