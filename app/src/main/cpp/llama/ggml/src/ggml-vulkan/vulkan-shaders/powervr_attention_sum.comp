@@ -1,0 +1,20 @@
+#version 450
+// Adds up the parts of powervr_attention_values.comp.
+#extension GL_GOOGLE_include_directive : enable
+#include "powervr_attention.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer P { vec4 part[]; };
+layout(binding = 1) writeonly buffer D { vec4 d[]; };
+
+void main() {
+    // 4 query heads x 32 vec4
+    const uint head = gl_WorkGroupID.y * 4 + gl_LocalInvocationID.x / 32;
+    const uint lane = gl_LocalInvocationID.x % 32;
+    vec4 sum = vec4(0);
+    for (uint i = 0; i < p.parts; i++) {
+        sum += part[(i * p.tokens + gl_WorkGroupID.x) * 512 + head * 32 + lane];
+    }
+    d[(p.first_token + gl_WorkGroupID.x) * p.dst_token + head * p.dst_head + lane] = sum;
+}

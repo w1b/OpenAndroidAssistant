@@ -13,7 +13,7 @@ plugins {
 }
 
 // The only place to change for a release: x.y.z, with y and z below 100.
-val appVersion = "0.1.0"
+val appVersion = "0.1.1"
 
 android {
   namespace = "org.openandroidassistant"

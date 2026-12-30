@@ -1,0 +1,46 @@
+#version 450
+// The index of the largest of KX values, for one row at a time.
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "generic_head.glsl"
+
+#define WARPS 32
+layout(local_size_x = 16, local_size_y = WARPS) in;
+
+layout(binding = 0) readonly buffer A { vec4 a[]; };
+layout(binding = 1) writeonly buffer D { int d[]; };
+
+shared vec2 best[WARPS]; // value, index
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint warp = gl_LocalInvocationID.y;
+    const uint n = p.KX / 4;
+    vec4 value = vec4(-3.402823466e+38);
+    uvec4 at = uvec4(0);
+    // every warp reads neighbouring vec4s
+    for (uint i = warp * 16 + gl_LocalInvocationID.x; i < n; i += 16 * WARPS) {
+        const vec4 x = a[row * n + i];
+        const bvec4 more = greaterThan(x, value);
+        value = mix(value, x, more);
+        at = mix(at, uvec4(i), more);
+    }
+    const float top = max(max(value.x, value.y), max(value.z, value.w));
+    const uint index = value.x == top ? at.x * 4 : value.y == top ? at.y * 4 + 1 : value.z == top ? at.z * 4 + 2 : at.w * 4 + 3;
+    const float warp_top = subgroupMax(top);
+    const uint warp_index = subgroupMin(top == warp_top ? index : 0xFFFFFFFFu);
+    if (gl_LocalInvocationID.x == 0) {
+        best[warp] = vec2(warp_top, uintBitsToFloat(warp_index));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        vec2 b = best[0];
+        for (uint i = 1; i < WARPS; i++) {
+            if (best[i].x > b.x || (best[i].x == b.x && floatBitsToUint(best[i].y) < floatBitsToUint(b.y))) {
+                b = best[i];
+            }
+        }
+        d[row] = int(floatBitsToUint(b.y));
+    }
+}

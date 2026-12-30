@@ -1,0 +1,46 @@
+#version 450
+// Combines the partial results of mali_attention.comp.
+#extension GL_GOOGLE_include_directive : enable
+#include "mali_attention.glsl"
+
+layout(local_size_x = 16) in;
+
+layout(binding = 0) readonly buffer P { vec4 partial[]; };
+layout(binding = 1) writeonly buffer D { vec4 d[]; };
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile = gl_WorkGroupID.x;
+    const uint token = p.first_token + tile / 4;
+    const uint head = tile % 4;
+    const uint chunks = (p.cells + p.chunk - 1) / p.chunk;
+    const uint stride = p.tokens * 4 * PARTIAL;
+
+    vec4 base = vec4(-1e30);
+    for (uint c = 0; c < chunks; c++) {
+        const uint at = c * stride + tile * PARTIAL;
+        base = max(base, vec4(partial[at].xy, partial[at + 1].xy));
+    }
+    vec4 sum = vec4(0);
+    vec4 o0[4], o1[4];
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        o0[i] = vec4(0);
+        o1[i] = vec4(0);
+    }
+    for (uint c = 0; c < chunks; c++) {
+        const uint at = c * stride + tile * PARTIAL;
+        const vec4 a = partial[at], b = partial[at + 1];
+        const vec4 f = exp(vec4(a.xy, b.xy) - base);
+        sum += vec4(a.zw, b.zw) * f;
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            o0[i] += partial[at + 2 + i * 32 + lane * 2] * f[i];
+            o1[i] += partial[at + 2 + i * 32 + lane * 2 + 1] * f[i];
+        }
+    }
+    const vec4 n = 1.0 / max(sum, vec4(1e-37));
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        const uint at = token * p.dst_token + (head * 4 + i) * p.dst_head + lane * 2;
+        d[at] = o0[i] * n[i];
+        d[at + 1] = o1[i] * n[i];
+    }
+}

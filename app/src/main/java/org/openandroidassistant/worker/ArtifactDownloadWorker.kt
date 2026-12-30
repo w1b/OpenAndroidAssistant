@@ -17,12 +17,17 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -31,6 +36,8 @@ import org.openandroidassistant.MainActivity
 import org.openandroidassistant.R
 import org.openandroidassistant.data.model.ArchiveExtractor
 import org.openandroidassistant.data.model.ArchiveType
+import org.openandroidassistant.data.model.Artifacts
+import org.openandroidassistant.model.OmniChatModel
 
 /** Input, progress and output keys of [ArtifactDownloadWorker]. */
 object DownloadKeys {
@@ -83,6 +90,7 @@ class ArtifactDownloadWorker(context: Context, params: WorkerParameters) :
       try {
         setForeground(foregroundInfo(percent = 0))
         install()
+        if (inputData.getString(DownloadKeys.FILE_NAME) == Artifacts.OMNI.fileName) prepareModel()
         Result.success()
       } catch (e: IOException) {
         Log.e(TAG, "Artifact install failed", e)
@@ -91,6 +99,25 @@ class ArtifactDownloadWorker(context: Context, params: WorkerParameters) :
     }
 
   override suspend fun getForegroundInfo(): ForegroundInfo = foregroundInfo(percent = 0)
+
+  /** Finds out how this phone runs the model now, or the first question would have to wait for it. */
+  private suspend fun prepareModel() {
+    setProgress(workDataOf(DownloadKeys.UNZIPPING to true))
+    try {
+      EntryPointAccessors.fromApplication(applicationContext, Models::class.java).omni().chooseEngine()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: IllegalStateException) {
+      // The download itself is fine, and asking something says what's wrong.
+      Log.w(TAG, "No engine for the on-device model", e)
+    }
+  }
+
+  @EntryPoint
+  @InstallIn(SingletonComponent::class)
+  interface Models {
+    fun omni(): OmniChatModel
+  }
 
   private suspend fun install() {
     val input = inputData
@@ -149,7 +176,7 @@ class ArtifactDownloadWorker(context: Context, params: WorkerParameters) :
   private suspend fun fetchAll(transfers: List<Transfer>) {
     val meter = Meter(total = transfers.sumOf { it.size })
     for (t in transfers) {
-      if (t.size > 0 && t.target.length() == t.size && t.sha256.isEmpty()) {
+      if (t.size > 0 && t.target.length() == t.size) {
         meter.skip(t.size)
         continue
       }

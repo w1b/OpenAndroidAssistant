@@ -1,0 +1,78 @@
+#version 450
+// Repacked weights x 4 interleaved columns per warp. The warps of a workgroup either take different columns and share
+// their weights through the L1 cache or, when there's too little work to fill the GPU, split K between them.
+#extension GL_GOOGLE_include_directive : enable
+#include "mali_mul.glsl"
+
+layout(binding = 1) readonly buffer BS { vec4 b_scale[]; };
+
+layout(constant_id = 1) const bool SPLIT_K = false;
+
+shared vec4 part[SPLIT_K ? WARPS * 64 : 1];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint KB = p.K / 32;
+    const uint group = gl_WorkGroupID.y;
+    const uint tiles = (p.N + 3) / 4;
+    const uint warp = gl_LocalInvocationID.y;
+    const uint tile = SPLIT_K ? gl_WorkGroupID.x : gl_WorkGroupID.x * WARPS + warp;
+    if (tile >= tiles) {
+        return;
+    }
+    const uint a0 = group * KB;
+    const uint b0 = tile * KB;
+    const uint b_scale0 = tiles * KB * 8 + b0;
+
+    vec4 s0 = vec4(0), s1 = vec4(0), s2 = vec4(0), s3 = vec4(0);
+    const uint begin = SPLIT_K ? warp * KB / WARPS : 0;
+    const uint end = SPLIT_K ? (warp + 1) * KB / WARPS : KB;
+    for (uint kb = begin; kb < end; kb++) {
+        const vec4 sb = b_scale[b_scale0 + kb];
+        [[unroll]] for (uint run = 0; run < RUNS; run++) {
+            ivec4 c0 = ivec4(0), c1 = ivec4(0), c2 = ivec4(0), c3 = ivec4(0);
+            LOAD_RUN(a0 + kb, run)
+            [[unroll]] for (uint i = 0; i < STEPS; i++) {
+                const uvec4 v = ELEMENTS(i);
+                const ivec4 y = b[(b0 + kb) * 8 + WORD(run, i)];
+                c0 += dot4(v, y.x);
+                c1 += dot4(v, y.y);
+                c2 += dot4(v, y.z);
+                c3 += dot4(v, y.w);
+            }
+            const vec4 sa = weight_scale(a0, kb, run, lane);
+            s0 += vec4(c0) * (sa * sb.x);
+            s1 += vec4(c1) * (sa * sb.y);
+            s2 += vec4(c2) * (sa * sb.z);
+            s3 += vec4(c3) * (sa * sb.w);
+        }
+    }
+
+    if (SPLIT_K) {
+        const uint at = warp * 64 + lane * 4;
+        part[at] = s0;
+        part[at + 1] = s1;
+        part[at + 2] = s2;
+        part[at + 3] = s3;
+        barrier();
+        if (warp > 0) {
+            return;
+        }
+        [[unroll]] for (uint i = 1; i < WARPS; i++) {
+            s0 += part[i * 64 + lane * 4];
+            s1 += part[i * 64 + lane * 4 + 1];
+            s2 += part[i * 64 + lane * 4 + 2];
+            s3 += part[i * 64 + lane * 4 + 3];
+        }
+    }
+
+    const uint o = group * 16 + lane;
+    const uint n = tile * 4;
+    if (o >= p.stride) {
+        return; // padding
+    }
+    d[n * p.stride + o] = s0;
+    if (n + 1 < p.N) d[(n + 1) * p.stride + o] = s1;
+    if (n + 2 < p.N) d[(n + 2) * p.stride + o] = s2;
+    if (n + 3 < p.N) d[(n + 3) * p.stride + o] = s3;
+}

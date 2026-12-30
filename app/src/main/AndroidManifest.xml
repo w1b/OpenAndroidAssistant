@@ -221,6 +221,12 @@
                 android:value="On-device language model kept warm for the assistant." />
         </service>
 
+        <!-- Tries out ways to run the local model, in a process that may crash. -->
+        <service
+            android:name=".model.EngineCheckService"
+            android:exported="false"
+            android:process=":enginecheck" />
+
         <!-- WorkManager download foreground service. -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"

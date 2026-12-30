@@ -2,7 +2,7 @@ OpenAndroidAssistant includes the following third-party files, each under its ow
 
 ================================================================================
 llama.cpp
-  downloaded and compiled into the app; changes in app/src/main/cpp/patches
+  downloaded and compiled into the app; changes in app/src/main/cpp/llama and app/src/main/cpp/patches
   https://github.com/ggml-org/llama.cpp
 ================================================================================
 

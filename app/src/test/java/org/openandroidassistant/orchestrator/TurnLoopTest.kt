@@ -43,6 +43,11 @@ class TurnLoopTest {
   private class ScriptedSession(vararg messages: ModelMessage) : ChatSession {
     val script = ArrayDeque(messages.toList())
     val inputs = mutableListOf<ModelInput>()
+    val anticipated = mutableListOf<ModelInput?>()
+
+    override suspend fun anticipate(input: ModelInput?) {
+      anticipated += input
+    }
 
     override suspend fun run(input: ModelInput, onText: (String) -> Unit): RunResult {
       inputs += input
@@ -143,6 +148,17 @@ class TurnLoopTest {
     val outcome = loop(session).runTurn(FakeHost(), user)
     assertEquals(TurnLoop.Outcome.Ended(waitForReply = false), outcome)
     assertEquals(1, session.inputs.size)
+  }
+
+  @Test
+  fun whatIsReadAheadIsWhatTheTurnSends() = runTest {
+    val session = ScriptedSession(ModelMessage("Hello.", emptyList()))
+    val loop = loop(session)
+    val user = UserContent(text = "Hi", context = "(Current time: noon.)")
+    loop.anticipate(user)
+    assertEquals(emptyList<ModelInput>(), session.inputs)
+    loop.runTurn(FakeHost(), user)
+    assertEquals(session.anticipated, session.inputs.toList<ModelInput?>())
   }
 
   @Test

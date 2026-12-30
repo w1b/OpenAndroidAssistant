@@ -1,0 +1,67 @@
+#version 450
+// The weighted sum of one part of the values for one token. A cell's values are contiguous for all heads, 1 KB: 64
+// invocations load 8 elements each, 16 of them for one key/value head, and compute its 4 query heads.
+#extension GL_GOOGLE_include_directive : enable
+#include "powervr_attention.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer V { uvec4 v[]; };
+layout(binding = 1) readonly buffer W { uvec4 w[]; };
+layout(binding = 2) readonly buffer S { vec4 stats[]; };
+layout(binding = 3) writeonly buffer D { vec4 d[]; };
+
+void main() {
+    const uint head = gl_LocalInvocationID.x / 16;
+    const uint lane = gl_LocalInvocationID.x % 16;
+    const uint id = gl_WorkGroupID.x * 4 + head;
+    const uint stat = id * p.chunks * 2;
+
+    vec4 top = vec4(-1e30);
+    for (uint c = 0; c < p.chunks; c++) {
+        top = max(top, stats[stat + c * 2]);
+    }
+    vec4 total = vec4(0);
+    for (uint c = 0; c < p.chunks; c++) {
+        total += stats[stat + c * 2 + 1] * exp(max(stats[stat + c * 2] - top, -80.0));
+    }
+    const vec4 norm = 1.0 / max(total, vec4(1e-37));
+
+    vec4 o0[4], o1[4];
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        o0[i] = vec4(0);
+        o1[i] = vec4(0);
+    }
+    const uint steps = p.cells / 4;
+    const uint end = (gl_WorkGroupID.y + 1) * steps / p.parts;
+    uint chunk = 0xFFFFFFFFu;
+    vec4 f = vec4(0);
+    for (uint step = gl_WorkGroupID.y * steps / p.parts; step < end; step++) { // 4 cells
+        const uint cell = step * 4;
+        if (cell / CHUNK != chunk) {
+            chunk = cell / CHUNK;
+            f = norm * exp(max(stats[stat + chunk * 2] - top, -80.0));
+        }
+        const uvec4 w01 = w[(id * p.chunks * CHUNK + cell) / 2];
+        const uvec4 w23 = w[(id * p.chunks * CHUNK + cell) / 2 + 1];
+        const vec4 a[4] = { vec4(unpackHalf2x16(w01.x), unpackHalf2x16(w01.y)) * f, vec4(unpackHalf2x16(w01.z), unpackHalf2x16(w01.w)) * f,
+                            vec4(unpackHalf2x16(w23.x), unpackHalf2x16(w23.y)) * f, vec4(unpackHalf2x16(w23.z), unpackHalf2x16(w23.w)) * f };
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            const uvec4 x = v[(cell + c) * p.v_cell + head * p.v_head + lane];
+            const vec4 x0 = vec4(unpackHalf2x16(x.x), unpackHalf2x16(x.y));
+            const vec4 x1 = vec4(unpackHalf2x16(x.z), unpackHalf2x16(x.w));
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                o0[i] = fma(vec4(a[c][i]), x0, o0[i]);
+                o1[i] = fma(vec4(a[c][i]), x1, o1[i]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        // parts are put one after the other, 16 x 128 elements for each token
+        const uint at = p.parts > 1 ? (gl_WorkGroupID.y * p.tokens + gl_WorkGroupID.x) * 512 + (head * 4 + i) * 32 + lane * 2
+                                    : (p.first_token + gl_WorkGroupID.x) * p.dst_token + (head * 4 + i) * p.dst_head + lane * 2;
+        d[at] = o0[i];
+        d[at + 1] = o1[i];
+    }
+}

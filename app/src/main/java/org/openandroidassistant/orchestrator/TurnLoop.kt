@@ -152,6 +152,9 @@ class TurnLoop(
   /** Side effects that completed, for the interruption note. */
   val completedActions = mutableListOf<String>()
 
+  /** [user] is probably what [runTurn] gets next; null: something is. Must be over before that. */
+  suspend fun anticipate(user: UserContent?) = session.anticipate(user?.let { ModelInput(toolResults = owedResults, user = it) })
+
   /**
    * Runs one user turn to its end. Interruption is coroutine cancellation: the caller cancels
    * the job, and any committed action still finishes.

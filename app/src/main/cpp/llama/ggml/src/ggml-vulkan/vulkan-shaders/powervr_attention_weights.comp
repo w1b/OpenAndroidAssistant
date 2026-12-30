@@ -1,0 +1,75 @@
+#version 450
+// The weights of one chunk of cells for the 4 query heads of one token and key/value head. They are relative to the
+// largest one in the chunk, whose score is stored with their sum.
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "powervr_attention.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer Q { vec4 q[]; };
+layout(binding = 1) readonly buffer K { uvec4 k[]; };
+layout(binding = 2) readonly buffer M { f16vec4 mask[]; };
+layout(binding = 3) writeonly buffer W { uvec4 w[]; }; // f16, 2 cells x 4 query heads
+layout(binding = 4) writeonly buffer S { vec4 stats[]; };
+
+void main() {
+    const uint id = gl_WorkGroupID.x;
+    const uint head = id % 4;
+    const uint token = p.first_token + id / 4;
+    const uint first = gl_WorkGroupID.y * CHUNK + gl_LocalInvocationID.x * CELLS;
+    const bool used = first < p.cells;
+
+    vec4 s[CELLS]; // 4 query heads
+    [[unroll]] for (uint c = 0; c < CELLS; c++) {
+        s[c] = vec4(0);
+    }
+    if (used) {
+        const uint q0 = token * p.q_token + head * 4 * p.q_head;
+        const uint k0 = first * p.k_cell + head * p.k_head;
+        for (uint e = 0; e < 8; e++) { // 16 elements
+            f16vec4 a[4][4];
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                [[unroll]] for (uint j = 0; j < 4; j++) {
+                    a[i][j] = f16vec4(q[q0 + i * p.q_head + e * 4 + j]);
+                }
+            }
+            [[unroll]] for (uint c = 0; c < CELLS; c++) {
+                const uvec4 b0 = k[k0 + c * p.k_cell + e * 2];
+                const uvec4 b1 = k[k0 + c * p.k_cell + e * 2 + 1];
+                const f16vec4 b[4] = { f16vec4(unpackFloat2x16(b0.x), unpackFloat2x16(b0.y)), f16vec4(unpackFloat2x16(b0.z), unpackFloat2x16(b0.w)),
+                                       f16vec4(unpackFloat2x16(b1.x), unpackFloat2x16(b1.y)), f16vec4(unpackFloat2x16(b1.z), unpackFloat2x16(b1.w)) };
+                [[unroll]] for (uint j = 0; j < 4; j++) {
+                    s[c] += vec4(dot(a[0][j], b[j]), dot(a[1][j], b[j]), dot(a[2][j], b[j]), dot(a[3][j], b[j]));
+                }
+            }
+        }
+    }
+
+    vec4 top = vec4(-1e30);
+    [[unroll]] for (uint i = 0; i < CELLS; i += 4) {
+        const vec4 m = used ? vec4(mask[(token * p.mask_row + first + i) / 4]) : vec4(-1e30);
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            s[i + j] = m[j] < -1e4 ? vec4(-1e30) : s[i + j] * p.scale + m[j];
+            top = max(top, s[i + j]);
+        }
+    }
+    top = subgroupMax(top);
+
+    vec4 sum = vec4(0);
+    [[unroll]] for (uint c = 0; c < CELLS; c++) {
+        s[c] = exp(max(s[c] - top, -80.0)) * vec4(greaterThan(s[c], vec4(-1e29)));
+        sum += s[c];
+    }
+    sum = subgroupAdd(sum);
+
+    const uint at = (id * p.chunks + gl_WorkGroupID.y);
+    [[unroll]] for (uint c = 0; c < CELLS; c += 2) {
+        w[(at * CHUNK + gl_LocalInvocationID.x * CELLS + c) / 2] =
+            uvec4(packHalf2x16(s[c].xy), packHalf2x16(s[c].zw), packHalf2x16(s[c + 1].xy), packHalf2x16(s[c + 1].zw));
+    }
+    if (gl_LocalInvocationID.x == 0) {
+        stats[at * 2] = top;
+        stats[at * 2 + 1] = sum;
+    }
+}

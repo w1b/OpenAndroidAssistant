@@ -1,0 +1,88 @@
+#version 450
+// The weighted values of one chunk of cells for one token and key/value head, 4 query heads at once:
+// two warps with 2 heads each, which is what fits in the registers.
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "mali_attention.glsl"
+
+layout(local_size_x = 16, local_size_y = 2) in;
+
+layout(binding = 0) readonly buffer Q { vec4 q[]; };
+layout(binding = 1) readonly buffer K { uvec4 k[]; };
+layout(binding = 2) readonly buffer V { uvec4 v[]; };
+layout(binding = 3) readonly buffer M { float16_t mask[]; };
+layout(binding = 4) writeonly buffer P { vec4 partial[]; };
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile = gl_WorkGroupID.x;
+    const uint token = p.first_token + tile / 4;
+    const uint head = tile % 4;
+    const uint pair = gl_LocalInvocationID.y;
+
+    uvec4 query[2]; // f16
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        const uint at = token * p.q_token + (head * 4 + pair * 2 + i) * p.q_head + lane * 2;
+        const vec4 a = q[at], c = q[at + 1];
+        query[i] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(c.xy), packHalf2x16(c.zw));
+    }
+
+    // Weights are exp(score - base). The base is the first cell's score: f32 has room for scores far above it,
+    // and it only moves in the rare case that isn't enough.
+    vec2 base = vec2(-1e30);
+    vec2 sum = vec2(0);
+    vec4 o0[2], o1[2];
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        o0[i] = vec4(0);
+        o1[i] = vec4(0);
+    }
+
+    const uint end = min((gl_WorkGroupID.y + 1) * p.chunk, p.cells);
+    for (uint cell = gl_WorkGroupID.y * p.chunk; cell < end; cell++) {
+        const float m = float(mask[token * p.mask_row + cell]);
+        if (m < -1e4) {
+            continue;
+        }
+        const uvec4 key = k[cell * p.k_cell + head * p.k_head + lane];
+        vec2 part;
+        [[unroll]] for (uint i = 0; i < 2; i++) {
+            f16vec2 s = unpackFloat2x16(query[i].x) * unpackFloat2x16(key.x);
+            s = fma(unpackFloat2x16(query[i].y), unpackFloat2x16(key.y), s);
+            s = fma(unpackFloat2x16(query[i].z), unpackFloat2x16(key.z), s);
+            s = fma(unpackFloat2x16(query[i].w), unpackFloat2x16(key.w), s);
+            part[i] = float(s.x + s.y);
+        }
+        const vec2 score = subgroupAdd(part) * p.scale + m;
+
+        if (any(greaterThan(score, base + 40.0))) {
+            const vec2 higher = max(score, base);
+            const vec2 f = exp(base - higher);
+            sum *= f;
+            [[unroll]] for (uint i = 0; i < 2; i++) {
+                o0[i] *= f[i];
+                o1[i] *= f[i];
+            }
+            base = higher;
+        }
+        const vec2 w = exp(score - base);
+        sum += w;
+        const uvec4 value = v[cell * p.v_cell + head * p.v_head + lane];
+        const vec4 v0 = vec4(unpackHalf2x16(value.x), unpackHalf2x16(value.y));
+        const vec4 v1 = vec4(unpackHalf2x16(value.z), unpackHalf2x16(value.w));
+        [[unroll]] for (uint i = 0; i < 2; i++) {
+            o0[i] = fma(vec4(w[i]), v0, o0[i]);
+            o1[i] = fma(vec4(w[i]), v1, o1[i]);
+        }
+    }
+
+    const uint at = (gl_WorkGroupID.y * p.tokens * 4 + tile) * PARTIAL;
+    if (lane == 0) {
+        partial[at + pair] = vec4(base, sum);
+    }
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        partial[at + 2 + (pair * 2 + i) * 32 + lane * 2] = o0[i];
+        partial[at + 2 + (pair * 2 + i) * 32 + lane * 2 + 1] = o1[i];
+    }
+}

@@ -4,17 +4,27 @@
  */
 package org.openandroidassistant.model
 
+import android.content.Context
+import android.system.Os
+import java.io.File
+
 /**
  * libomni.so (src/main/cpp): one model with one conversation. Everything blocks, belongs on one thread except
  * [setCancelled], and throws [IllegalStateException] when it fails.
  */
 internal object OmniNative {
-  external fun hasGpu(): Boolean
+  /** The library reads its settings once, so in one process only the first [engine]'s count. */
+  fun loadLibrary(context: Context, engine: Engine) {
+    // Compiled shaders are kept where Android clears them with every app update.
+    Os.setenv("GGML_VK_CACHE_DIR", File(context.codeCacheDir, "omni").apply { mkdirs() }.path, true)
+    for ((name, value) in engine.environment) Os.setenv(name, value, true)
+    System.loadLibrary("omni")
+  }
 
-  external fun load(path: String, gpu: Boolean, contextTokens: Int, threads: Int): Long
+  external fun load(path: String, gpu: Boolean, contextTokens: Int): Long
 
   /** Adds the audio encoder, for [hear]. */
-  external fun loadEars(handle: Long, path: String, gpu: Boolean, threads: Int)
+  external fun loadEars(handle: Long, path: String, gpu: Boolean)
 
   external fun free(handle: Long)
 

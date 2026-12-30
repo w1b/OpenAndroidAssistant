@@ -1,0 +1,74 @@
+#version 450
+// Quantizes activations for mali_mul_mat.comp / mali_mul_vec.comp: 32-element blocks of int8 with an f32 scale.
+// COLS columns are interleaved word by word, so one ivec4 holds the same 4 elements of 4 columns (COLS == 4)
+// or 16 consecutive elements (COLS == 1). One invocation writes one block column.
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 16) in;
+
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) writeonly buffer Q { ivec4 q[]; };
+#if COLS == 4
+layout(binding = 1) writeonly buffer S { vec4 scale[]; };
+#else
+layout(binding = 1) writeonly buffer S { float scale[]; };
+#endif
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride; // of x, in vec4
+} p;
+
+int pack(vec4 v) {
+    const ivec4 i = ivec4(round(v)) & 0xFF;
+    return i.x | (i.y << 8) | (i.z << 16) | (i.w << 24);
+}
+
+void main() {
+    const uint KB = p.K / 32;
+    const uint tiles = (p.N + COLS - 1) / COLS;
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= KB * tiles) {
+        return;
+    }
+    const uint kb = id % KB;
+    const uint col0 = id / KB * COLS;
+
+    ivec4 o[2 * COLS];
+    vec4 d = vec4(0);
+    [[unroll]] for (uint i = 0; i < 2 * COLS; i++) {
+        o[i] = ivec4(0);
+    }
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        if (col0 + c < p.N) {
+            const uint base = (col0 + c) * p.stride + kb * 8;
+            vec4 v[8];
+            vec4 m = vec4(0);
+            [[unroll]] for (uint i = 0; i < 8; i++) {
+                v[i] = x[base + i];
+                m = max(m, abs(v[i]));
+            }
+            const float amax = max(max(m.x, m.y), max(m.z, m.w));
+            const float inv = amax > 0 ? 127.0 / amax : 0.0;
+            // the weights' nibbles are used in the high half of a byte: 16 times too large
+            d[c] = amax / (127.0 * 16.0);
+            [[unroll]] for (uint i = 0; i < 8; i++) {
+#if COLS == 4
+                o[(i & 3) * 2 + (i >> 2)][c] = pack(v[i] * inv);
+#else
+                o[i >> 2][i & 3] = pack(v[i] * inv);
+#endif
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < 2 * COLS; i++) {
+        q[id * 2 * COLS + i] = o[i];
+    }
+#if COLS == 4
+    scale[tiles * KB * 8 + id] = d;
+#else
+    scale[KB * 8 + id] = d.x;
+#endif
+}

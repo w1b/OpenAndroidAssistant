@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # libomni.so: omni.cpp and everything it needs from llama.cpp, in one library.
-# To work on llama.cpp itself, pass -Poaa.llama=<checkout with patches/ applied> to Gradle.
+# Our changes to llama.cpp: llama/ has the files we add, such as the kernels for each family of GPUs, where they go in its
+# source, and patches/ has the changes to its own files.
+# To work on llama.cpp itself, pass -Poaa.llama=<checkout with both applied> to Gradle.
 cmake_minimum_required(VERSION 3.24)
 project(omni LANGUAGES C CXX)
 
@@ -11,16 +13,32 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-# A changed patch needs a fresh copy of the source, so the folder is named after it.
+# When our changes change, everything made from the source before starts over.
 set(patch ${CMAKE_CURRENT_SOURCE_DIR}/patches/llama.patch)
-file(SHA256 ${patch} patch_id)
-string(SUBSTRING ${patch_id} 0 8 patch_id)
+file(GLOB_RECURSE added CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/llama/*)
+set(changes "")
+foreach (file ${patch} ${added})
+  file(SHA256 ${file} hash)
+  string(APPEND changes "${file} ${hash}\n")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${file})
+endforeach()
+string(SHA256 changes "${changes}")
+set(llama ${CMAKE_CURRENT_BINARY_DIR}/llama)
+set(previous "")
+if (EXISTS ${llama}.changes)
+  file(READ ${llama}.changes previous)
+endif()
+if (NOT previous STREQUAL changes)
+  file(REMOVE_RECURSE ${llama} ${llama}-subbuild ${llama}-build ${CMAKE_BINARY_DIR}/vk-shaderc)
+endif()
 FetchContent_Declare(llama
   URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/868803eb50d0c014f8c68a6ab94a877e90920416 # b13665
   URL_HASH SHA256=fb93bc67e2c5ef7363c25d55eedf22292b6bd9eeb074feb5720b2b48c736f22c
   PATCH_COMMAND patch -p1 -i ${patch}
-  SOURCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/llama-${patch_id}
-  SUBBUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/llama-${patch_id}-subbuild
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/llama .
+  SOURCE_DIR ${llama}
+  SUBBUILD_DIR ${llama}-subbuild
+  BINARY_DIR ${llama}-build
   EXCLUDE_FROM_ALL)
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
@@ -54,11 +72,12 @@ if (OMNI_GPU)
 endif()
 
 FetchContent_MakeAvailable(llama)
+file(WRITE ${llama}.changes ${changes})
 
 add_library(omni SHARED omni.cpp)
 target_link_libraries(omni PRIVATE llama mtmd)
 if (ANDROID)
-  target_link_libraries(omni PRIVATE log)
+  target_link_libraries(omni PRIVATE android log)
 else()
   find_package(JNI REQUIRED)
   target_include_directories(omni PRIVATE ${JNI_INCLUDE_DIRS})

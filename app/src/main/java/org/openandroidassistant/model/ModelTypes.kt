@@ -84,6 +84,12 @@ interface ChatSession : AutoCloseable {
    */
   suspend fun run(input: ModelInput, onText: (String) -> Unit = {}): RunResult
 
+  /**
+   * [input] is probably what [run] gets next, or null while that's unknown: does what it can in advance. Changes nothing
+   * about the conversation, and must be over before [run] is called.
+   */
+  suspend fun anticipate(input: ModelInput?) {}
+
   /** Aborts an in-flight [run] from any thread. */
   fun cancel()
 

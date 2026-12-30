@@ -5,6 +5,7 @@
 package org.openandroidassistant.stt
 
 import android.os.SystemClock
+import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
@@ -19,6 +20,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+private const val PERF_TAG = "OaaPerf"
+
 /** Live text is refreshed at most this often; longer recordings wait longer between passes. */
 private const val MIN_PREVIEW_INTERVAL_MS = 300L
 /**
@@ -26,6 +29,7 @@ private const val MIN_PREVIEW_INTERVAL_MS = 300L
  * when the turn ends (800 ms of silence) instead of starting then.
  */
 private const val FINAL_AFTER_SILENCE_SAMPLES = 16000 * 300 / 1000
+private const val PAUSE_BEGINS_SAMPLES = 16000 * 100 / 1000
 
 /**
  * Speech-to-text with NVIDIA Parakeet TDT 0.6B v3 (int8) through sherpa-onnx.
@@ -133,8 +137,10 @@ private class ParakeetStream(private val engine: ParakeetSttEngine) : SttStream 
     val now = SystemClock.elapsedRealtime()
     val pause = speechEnd > 0 && length - speechEnd >= FINAL_AFTER_SILENCE_SAMPLES
     val wantCandidate = pause && candidateFor != speechEnd
+    // The pass for a pause is about to be taken, and would have to wait for a preview that's running.
+    val pauseBegins = !pause && speechEnd > 0 && length - speechEnd >= PAUSE_BEGINS_SAMPLES
     // A pass costs more as the recording grows; space them so decoding takes at most half the time.
-    val wantPreview = now - lastPassStartedAt >= maxOf(MIN_PREVIEW_INTERVAL_MS, 2 * lastPassMs)
+    val wantPreview = !pauseBegins && now - lastPassStartedAt >= maxOf(MIN_PREVIEW_INTERVAL_MS, 2 * lastPassMs)
     if ((wantCandidate || wantPreview) && passRunning.compareAndSet(false, true)) {
       lastPassStartedAt = now
       val (buffer, n) = synchronized(this) { samples to length }
@@ -146,7 +152,10 @@ private class ParakeetStream(private val engine: ParakeetSttEngine) : SttStream 
             val text = engine.decode(buffer, n)
             lastPassMs = SystemClock.elapsedRealtime() - started
             if (!closed) preview = text
-            if (covers >= 0) candidate = covers to text
+            if (covers >= 0) {
+              candidate = covers to text
+              Log.i(PERF_TAG, "stt_pause audio_ms=${n / 16} ms=$lastPassMs waited_ms=${started - now}")
+            }
           }
         } finally {
           passRunning.set(false)
@@ -155,6 +164,9 @@ private class ParakeetStream(private val engine: ParakeetSttEngine) : SttStream 
     }
     return preview
   }
+
+  override val settled: String?
+    get() = candidate?.takeIf { it.first == speechEnd }?.second
 
   override fun peek(): String {
     engine.load()

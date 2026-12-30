@@ -1,0 +1,145 @@
+#version 450
+// Packed weights x COLS columns of activations. An invocation computes 4 rows. More rows or columns are slower, because
+// their registers leave room for fewer invocations at a time.
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_integer_dot_product : require
+#include "powervr_mul.glsl"
+
+layout(constant_id = 0) const uint SPLIT = 1; // K is split between this many invocations, a power of 2
+layout(local_size_x = 128) in;                // one subgroup, for which barriers are free
+
+layout(binding = 0) readonly buffer A { uvec4 a[]; };
+layout(binding = 0) readonly buffer AF { f16vec4 a_f16[]; };
+layout(binding = 1) readonly buffer Y { uvec4 y[]; };
+layout(binding = 1) readonly buffer YF { vec4 y_f32[]; };
+layout(binding = 2) writeonly buffer D { vec4 d[]; };
+
+#ifdef Q6_K
+#define WORDS 6
+#else
+#define WORDS 4
+#endif
+// A group of 64 rows, 16 x 4.
+const uint BLOCK = WORDS * 16 + 8 * RUNS;
+
+shared vec4 part[SPLIT > 1 ? COLS * 128 : 1];
+
+void main() {
+    const uint width = 128 / SPLIT;
+    const uint lane = gl_LocalInvocationID.x % width;
+    const uint split = gl_LocalInvocationID.x / width;
+    const uint chunks = p.K / 256;
+    const uint tile = gl_WorkGroupID.x;
+    const uint row4 = gl_WorkGroupID.y * width + lane; // rows / 4 in this dispatch
+    const uint a_group = row4 / 16 * chunks * 8 * BLOCK;
+    const uint a_lane = row4 % 16;
+    if (p.first_row4 + row4 >= p.rows4 && SPLIT == 1) {
+        return; // padding
+    }
+
+    vec4 sum[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        sum[c] = vec4(0);
+    }
+
+    // blocks of 32 elements. Threads that load one after the other for long leave the GPU idle at the end of a dispatch,
+    // hence SPLIT.
+    const uint blocks = chunks * 8;
+    const uint end = (split + 1) * blocks / SPLIT;
+    for (uint block = split * blocks / SPLIT; block < end; block++) {
+        const uint base = a_group + block * BLOCK;
+        const uint y0 = (tile * chunks + block / 8) * Y_CHUNK;
+        const uint kb = block % 8;
+#if COLS == 4
+        const vec4 y_scale = y_f32[y0 + Y_SCALES + kb];
+#elif COLS == 2
+        const vec4 y_scales = y_f32[y0 + Y_SCALES + kb / 2];
+        const vec2 y_scale = kb % 2 == 0 ? y_scales.xy : y_scales.zw;
+#else
+        const float y_scale[1] = { y_f32[y0 + Y_SCALES + kb / 4][kb % 4] };
+#endif
+        uvec4 v[WORDS];
+        [[unroll]] for (uint i = 0; i < WORDS; i++) {
+            v[i] = a[base + a_lane * WORDS + i];
+        }
+        [[unroll]] for (uint run = 0; run < RUNS; run++) {
+            uvec4 n[COLS];
+            uvec4 weights = uvec4(0);
+            [[unroll]] for (uint c = 0; c < COLS; c++) {
+                n[c] = uvec4(0);
+            }
+            [[unroll]] for (uint i = 0; i < 4 / RUNS; i++) { // 8 elements
+                const uint step = run * (4 / RUNS) + i;
+#ifdef Q6_K
+                const uvec4 low = v[4 + run] >> (i * 4);
+                const uvec4 v0 = ((v[step] & 0x0F0F0F0Fu) << 2) | (low & 0x03030303u);
+                const uvec4 v1 = ((v[step] >> 2) & 0x3C3C3C3Cu) | ((low >> 2) & 0x03030303u);
+#else
+                const uvec4 v0 = v[step] & 0x0F0F0F0Fu;
+                const uvec4 v1 = (v[step] >> 4) & 0x0F0F0F0Fu;
+#endif
+                const uvec4 both = v0 + v1;
+                [[unroll]] for (uint r = 0; r < 4; r++) {
+                    weights[r] += dotPacked4x8EXT(both[r], 0x01010101u);
+                }
+                const uint at = kb * 8 + step * 2;
+#if COLS == 4
+                const uvec4 b0 = y[y0 + at];
+                const uvec4 b1 = y[y0 + at + 1];
+#elif COLS == 2
+                const uvec4 b = y[y0 + at / 2];
+                const uvec2 b0 = b.xy;
+                const uvec2 b1 = b.zw;
+#else
+                const uvec4 b = y[y0 + at / 4];
+                const uvec4 b0 = (at & 2) == 0 ? b.xxxx : b.zzzz;
+                const uvec4 b1 = (at & 2) == 0 ? b.yyyy : b.wwww;
+#endif
+                [[unroll]] for (uint c = 0; c < COLS; c++) {
+                    [[unroll]] for (uint r = 0; r < 4; r++) {
+                        n[c][r] += dotPacked4x8EXT(v0[r], b0[c]);
+                        n[c][r] += dotPacked4x8EXT(v1[r], b1[c]);
+                    }
+                }
+            }
+            const vec4 scale = vec4(a_f16[(base + WORDS * 16) * 2 + run * 16 + a_lane]);
+#if COLS == 4
+            const uvec4 offset = y[y0 + Y_SUMS + kb * RUNS + run];
+#else
+            const uint at = (kb * RUNS + run) * COLS;
+            const uvec4 four = y[y0 + Y_SUMS + at / 4];
+            const uvec2 offset = at % 4 == 0 ? four.xy : at % 4 == 1 ? four.yz : at % 4 == 2 ? four.zw : four.ww;
+#endif
+            // the 128 added to the activations
+            weights <<= 7;
+            [[unroll]] for (uint c = 0; c < COLS; c++) {
+                precise const vec4 f = uintBitsToFloat(n[c] + offset[c] - weights) - 12582912.0;
+                sum[c] += (scale * y_scale[c]) * f;
+            }
+        }
+    }
+
+    if (SPLIT > 1) {
+        [[unroll]] for (uint c = 0; c < COLS; c++) {
+            part[c * 128 + gl_LocalInvocationID.x] = sum[c];
+        }
+        barrier();
+        if (split > 0) {
+            return;
+        }
+        [[unroll]] for (uint i = 1; i < SPLIT; i++) {
+            [[unroll]] for (uint c = 0; c < COLS; c++) {
+                sum[c] += part[c * 128 + i * width + lane];
+            }
+        }
+        if (p.first_row4 + row4 >= p.rows4) {
+            return; // padding
+        }
+    }
+
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        if (tile * COLS + c < p.N) {
+            d[(tile * COLS + c) * p.rows4 + p.first_row4 + row4] = sum[c];
+        }
+    }
+}

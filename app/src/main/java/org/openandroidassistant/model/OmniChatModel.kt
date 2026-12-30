@@ -7,7 +7,6 @@ package org.openandroidassistant.model
 import android.content.Context
 import android.os.Build
 import android.os.SystemClock
-import android.system.Os
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.ByteArrayOutputStream
@@ -21,7 +20,11 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -38,7 +41,6 @@ private const val TAG = "OmniChatModel"
 private const val PERF_TAG = "OaaPerf"
 
 private const val CONTEXT_TOKENS = 10_240
-private const val THREADS = 4
 
 /**
  * The on-device model, LFM3-Omni, on llama.cpp. It has one conversation at a time; [openSession] waits for the
@@ -75,17 +77,29 @@ constructor(
   private val conversation = Mutex()
   @Volatile private var engine: OmniEngine? = null
 
+  private val engines by lazy {
+    val app = context.packageManager.getPackageInfo(context.packageName, 0)
+    EngineChooser(
+      file = File(context.noBackupFilesDir, "engines.json"),
+      // Updates can bring a different driver, engine or model.
+      phone = "${Build.FINGERPRINT} ${app.longVersionCode} ${app.lastUpdateTime} ${Artifacts.OMNI.fileName}",
+      check = { EngineCheckService.check(context, it, artifacts.installedPath(Artifacts.OMNI)) },
+    )
+  }
+
+  /** Checks go on when whoever waits for them leaves, such as when the overlay is closed. */
+  private val checks = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+  /** Finds out how to run the model on this phone, which takes a while after the download and after updates. */
+  internal suspend fun chooseEngine(): Engine = checks.async { engines.choose() }.await()
+
   override suspend fun prepare() {
     loading.withLock {
       val ears = kind == ModelKind.AUDIO_IN
-      if (engine?.let { it.hears == ears } == true) return
+      if (engine?.let { it.hears == ears && !it.broken } == true) return
       _loadState.value = LoadState.Loading
       try {
-        withContext(dispatcher) {
-          engine?.close()
-          engine = null
-          engine = load(ears)
-        }
+        load(ears)
         _loadState.value = LoadState.Ready
       } catch (e: CancellationException) {
         // Whoever wanted it left (e.g. the overlay was closed): not a failure. The load itself
@@ -114,9 +128,7 @@ constructor(
   override suspend fun openSession(spec: SessionSpec): ChatSession {
     conversation.lock()
     try {
-      prepare()
-      val engine = checkNotNull(engine)
-      withContext(dispatcher) { engine.start(spec) }
+      val engine = start(spec)
       return OmniSession(engine, spec, dispatcher) { conversation.unlock() }
     } catch (e: Throwable) {
       conversation.unlock()
@@ -128,35 +140,66 @@ constructor(
   suspend fun warmUp(spec: SessionSpec) {
     if (!conversation.tryLock()) return
     try {
-      engine?.let { withContext(dispatcher) { it.start(spec) } }
+      if (engine != null) start(spec)
     } finally {
       conversation.unlock()
     }
   }
 
-  private fun load(ears: Boolean): OmniEngine {
+  /** The loaded engine with [spec]'s prompt read. One that fails at that is replaced by the next best. */
+  private suspend fun start(spec: SessionSpec): OmniEngine {
+    var failures = 0
+    while (true) {
+      prepare()
+      val engine = checkNotNull(engine)
+      try {
+        withContext(dispatcher) { engine.start(spec) }
+        return engine
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: IllegalStateException) {
+        Log.w(TAG, "${engine.engine} couldn't read the prompt", e)
+        engine.broken = true
+        if (++failures == Engine.entries.size) throw e
+      }
+    }
+  }
+
+  /** Sets [engine] to the best one that loads. */
+  private suspend fun load(ears: Boolean) {
     val model = artifacts.installedPath(Artifacts.OMNI)
     val encoder = if (ears) artifacts.installedPath(Artifacts.OMNI_EARS) else null
     check(model.isFile) { "The on-device model isn't downloaded" }
     check(cpuIsSupported) { "This phone's processor can't run the on-device model" }
-    // Compiled shaders are kept where Android clears them with every app update.
-    val shaders = File(context.codeCacheDir, "omni").apply { mkdirs() }
-    val rehearse = shaders.list().isNullOrEmpty()
-    Os.setenv("GGML_VK_CACHE_DIR", shaders.path, true)
-    System.loadLibrary("omni")
-    val prompts = File(context.noBackupFilesDir, "omni")
-    val started = SystemClock.elapsedRealtime()
-    val gpu = systemProperty("debug.oaa.backend") != "cpu" && OmniNative.hasGpu()
-    val engine =
-      try {
-        OmniEngine(model, encoder, gpu, prompts, rehearse)
-      } catch (e: IllegalStateException) {
-        if (!gpu) throw e
-        Log.w(TAG, "The GPU can't run the model; using the CPU", e)
-        OmniEngine(model, encoder, gpu = false, prompts, rehearse = false)
+    engine?.let {
+      if (it.broken) engines.distrust(it.engine)
+      withContext(dispatcher) {
+        engine = null
+        it.close()
       }
-    Log.i(PERF_TAG, "omni_load gpu=${engine.gpu} ears=$ears elapsed_ms=${SystemClock.elapsedRealtime() - started}")
-    return engine
+    }
+    val tried = mutableSetOf<Engine>()
+    var failure: IllegalStateException? = null
+    while (true) {
+      val chosen = systemProperty("debug.oaa.engine")?.let(Engine::valueOf) ?: chooseEngine()
+      if (!tried.add(chosen)) throw checkNotNull(failure)
+      try {
+        withContext(dispatcher) {
+          val started = SystemClock.elapsedRealtime()
+          OmniNative.loadLibrary(context, chosen)
+          // Kept even when nobody waits for it anymore.
+          engine = OmniEngine(model, encoder, chosen, prompts = File(context.noBackupFilesDir, "omni"))
+          Log.i(PERF_TAG, "omni_load engine=$chosen ears=$ears elapsed_ms=${SystemClock.elapsedRealtime() - started}")
+        }
+        return
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: IllegalStateException) {
+        Log.w(TAG, "$chosen couldn't load the model", e)
+        engines.distrust(chosen)
+        failure = e
+      }
+    }
   }
 
   private companion object {
@@ -169,21 +212,19 @@ constructor(
   }
 }
 
-/**
- * One loaded model. Blocking; used from one thread, except [cancel]. [prompts] is where states are kept. [rehearse]:
- * answer something before the first conversation, so that it doesn't have to wait for shaders to compile.
- */
-internal class OmniEngine(private val model: File, ears: File?, val gpu: Boolean, private val prompts: File, private var rehearse: Boolean) :
-  AutoCloseable {
+/** One loaded model. Blocking; used from one thread, except [cancel]. [prompts] is where states are kept. */
+internal class OmniEngine(private val model: File, ears: File?, val engine: Engine, private val prompts: File) : AutoCloseable {
   val hears = ears != null
-  private val handle = OmniNative.load(model.path, gpu, CONTEXT_TOKENS, THREADS)
+  /** Something failed that shouldn't: the state can't be relied on anymore. */
+  @Volatile var broken = false
+  private val handle = OmniNative.load(model.path, engine.gpu, CONTEXT_TOKENS)
   private var prompt: String? = null
   private var promptEnd = 0
   @Volatile private var cancelled = false
 
   init {
     try {
-      ears?.let { OmniNative.loadEars(handle, it.path, gpu, THREADS) }
+      ears?.let { OmniNative.loadEars(handle, it.path, engine.gpu) }
     } catch (e: Throwable) {
       close()
       throw e
@@ -210,14 +251,6 @@ internal class OmniEngine(private val model: File, ears: File?, val gpu: Boolean
     }
     prompt = id
     promptEnd = OmniNative.position(handle)
-    if (rehearse) {
-      rehearse = false
-      mark()
-      val (before, after) = Lfm3Format.turn(ModelInput(user = UserContent(text = "Set a timer for ten minutes.")), afterMessage = false)
-      val guesser = ToolCallGuesser(spec.tools)
-      reply(before, null, after) { guesser.guess(it) }
-      rewind()
-    }
     Log.i(PERF_TAG, "omni_prompt restored=$restored tokens=$promptEnd elapsed_ms=${SystemClock.elapsedRealtime() - started}")
   }
 
@@ -231,23 +264,27 @@ internal class OmniEngine(private val model: File, ears: File?, val gpu: Boolean
     OmniNative.setCancelled(handle, cancelled)
   }
 
-  /**
-   * Reads a turn and writes the model's message. [onText] gets the message so far and returns what probably comes
-   * next, or null when that can't be guessed. Null when cancelled.
-   */
-  fun reply(before: List<Piece>, speech: FloatArray?, after: List<Piece>, onText: (String) -> String?): String? {
+  /** Reads a turn, up to where the model's message begins. False when cancelled on the way. */
+  fun read(before: List<Piece>, speech: FloatArray?, after: List<Piece>): Boolean {
     val started = SystemClock.elapsedRealtime()
     val from = OmniNative.position(handle)
     if (speech == null) {
-      if (!OmniNative.read(handle, tokens(before + after), true)) return null
+      if (!OmniNative.read(handle, tokens(before + after), true)) return false
     } else {
-      if (!OmniNative.read(handle, tokens(before), false)) return null
-      if (!OmniNative.hear(handle, speech)) return null
-      if (!OmniNative.read(handle, tokens(after), true)) return null
+      if (!OmniNative.read(handle, tokens(before), false)) return false
+      if (!OmniNative.hear(handle, speech)) return false
+      if (!OmniNative.read(handle, tokens(after), true)) return false
     }
-    val read = OmniNative.position(handle) - from
-    val readAt = SystemClock.elapsedRealtime()
+    Log.i(PERF_TAG, "omni_read tokens=${OmniNative.position(handle) - from} ms=${SystemClock.elapsedRealtime() - started}")
+    return true
+  }
 
+  /**
+   * Writes the model's message after what was [read]. [onText] gets the message so far and returns what probably comes
+   * next, or null when that can't be guessed. Null when cancelled.
+   */
+  fun write(maxTokens: Int = MAX_MESSAGE_TOKENS, onText: (String) -> String?): String? {
+    val started = SystemClock.elapsedRealtime()
     val bytes = ByteArrayOutputStream()
     var picked = intArrayOf(OmniNative.next(handle))
     var written = 0
@@ -258,8 +295,8 @@ internal class OmniEngine(private val model: File, ears: File?, val gpu: Boolean
       written += picked.size
       val message = bytes.toString(Charsets.UTF_8.name())
       val guess = onText(message)
-      if (end >= 0 || written >= MAX_MESSAGE_TOKENS) {
-        Log.i(PERF_TAG, "omni_reply read=$read read_ms=${readAt - started} wrote=$written steps=$steps write_ms=${SystemClock.elapsedRealtime() - readAt}")
+      if (end >= 0 || written >= maxTokens) {
+        Log.i(PERF_TAG, "omni_write tokens=$written steps=$steps ms=${SystemClock.elapsedRealtime() - started}")
         return message
       }
       if (cancelled) return null
@@ -273,7 +310,7 @@ internal class OmniEngine(private val model: File, ears: File?, val gpu: Boolean
 
   /** Everything the state after the prompt depends on. */
   private fun fingerprint(pieces: List<Piece>): String {
-    val text = "${model.name} ${model.length()} $gpu $CONTEXT_TOKENS " + pieces.joinToString("") { it.text }
+    val text = "${model.name} ${model.length()} $engine $CONTEXT_TOKENS " + pieces.joinToString("") { it.text }
     return MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
   }
 
@@ -298,6 +335,46 @@ internal class OmniSession(
   /** The assistant's last message isn't closed until the next turn. */
   private var afterMessage = false
   private var calls = 0
+  /** Read in advance: after the engine's mark, and not part of the conversation until [run] gets the same input. */
+  private var ahead: ModelInput? = null
+
+  override suspend fun anticipate(input: ModelInput?) =
+    withContext(dispatcher) {
+      if (closed.get() || (if (input == null) ahead != null || !engine.engine.gpu else input == ahead)) return@withContext
+      engine.cancel(false)
+      try {
+        if (read(input ?: WARM_UP) && input != null) ahead = input else engine.rewind()
+      } catch (e: IllegalStateException) {
+        Log.w(TAG, "couldn't read ahead", e)
+        recover()
+      }
+    }
+
+  /** Reads [input] from the end of the conversation. */
+  private fun read(input: ModelInput): Boolean {
+    if (ahead != null) {
+      ahead = null
+      engine.rewind()
+    }
+    engine.mark()
+    val (before, after) = Lfm3Format.turn(input, afterMessage)
+    return engine.read(before, input.user?.audio?.toFloats(), after)
+  }
+
+  private companion object {
+    /**
+     * After a few seconds without work the GPU has slowed down, and Android may have compressed some of the model's
+     * memory. Undoing that takes longer than reading a question, so something of the same length is read before one is
+     * expected. The processor would only take time from speech recognition this way, and gains less.
+     */
+    val WARM_UP = ModelInput(user = UserContent(text = "What is the weather going to be like tomorrow morning, and do I need to take a warm jacket with me?"))
+  }
+
+  /** Back to the last mark after a failure, if the engine still can. */
+  private fun recover() {
+    ahead = null
+    if (runCatching { engine.rewind() }.isFailure) engine.broken = true
+  }
 
   override suspend fun run(input: ModelInput, onText: (String) -> Unit): RunResult =
     withContext(dispatcher) {
@@ -307,10 +384,11 @@ internal class OmniSession(
         var shown = ""
         val result =
           try {
-            engine.mark()
-            val (before, after) = Lfm3Format.turn(input, afterMessage)
+            val isRead = input == ahead || read(input)
+            ahead = null
             val message =
-              engine.reply(before, input.user?.audio?.toFloats(), after) { text ->
+              if (!isRead) null
+              else engine.write { text ->
                 val visible = Lfm3Format.visibleText(text)
                 if (visible.length > shown.length && !visible.endsWith('\uFFFD')) {
                   shown = visible
@@ -329,7 +407,7 @@ internal class OmniSession(
             }
           } catch (e: IllegalStateException) {
             Log.e(TAG, "run failed", e)
-            runCatching { engine.rewind() }
+            recover()
             RunResult.Error(ModelError.Failed(e.message ?: "The on-device model failed"))
           } catch (e: Throwable) {
             continuation.resumeWithException(e)

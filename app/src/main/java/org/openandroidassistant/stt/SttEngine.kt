@@ -28,6 +28,10 @@ interface SttStream : AutoCloseable {
    */
   fun accept(frame: ShortArray, speech: Boolean): String
 
+  /** The transcript once the user has paused: the final one, unless they go on. */
+  val settled: String?
+    get() = null
+
   /** The transcript of everything fed so far, decoded now; waits for the model if it's still loading. */
   fun peek(): String
 

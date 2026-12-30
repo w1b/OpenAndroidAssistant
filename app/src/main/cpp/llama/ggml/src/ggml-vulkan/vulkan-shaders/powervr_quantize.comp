@@ -1,0 +1,50 @@
+#version 450
+// Activations as u8, x / scale + 128 with a scale for 32 elements of a column: models have a few very large ones, which
+// would take the precision of everything that shares their scale. PowerVR has dot products for unsigned bytes only.
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_integer_dot_product : require
+#include "powervr_mul.glsl"
+
+layout(local_size_x = 64) in; // one subgroup: 256 elements
+
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) writeonly buffer Y { uint y[]; };
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint chunks = p.K / 256;
+    const uint id = gl_WorkGroupID.x;
+    const uint col0 = id / chunks * COLS;
+
+    vec4 v[COLS];
+    vec4 top = vec4(0);
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        v[c] = col0 + c < p.N ? x[(col0 + c) * p.stride + id % chunks * 64 + lane] : vec4(0);
+        const vec4 a = abs(v[c]);
+        top[c] = max(max(a.x, a.y), max(a.z, a.w));
+    }
+    top = max(subgroupClusteredMax(top, 8), vec4(1e-20));
+
+    uvec4 q = uvec4(0), sum = uvec4(0);
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        q[c] = packSnorm4x8(v[c] / top[c]) ^ 0x80808080u;
+        sum[c] = dotPacked4x8EXT(q[c], 0x01010101u);
+    }
+    sum = subgroupClusteredAdd(sum, 8 / RUNS);
+
+    // What the zero points of weights and activations add, except for the 128 times the weights, negated. Together with
+    // the bits of 1.5 * 2^23 an integer becomes a float with one subtraction; conversions are slow.
+    const uvec4 offset = 0x4B400000u + 128 * ZERO * (32 / RUNS) - ZERO * sum;
+    const uint at = id * Y_CHUNK * 4;
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        y[at + lane * COLS + c] = q[c];
+        if (lane % (8 / RUNS) == 0) {
+            y[at + Y_SUMS * 4 + lane / (8 / RUNS) * COLS + c] = offset[c];
+        }
+        if (lane % 8 == 0) {
+            y[at + Y_SCALES * 4 + lane / 8 * COLS + c] = floatBitsToUint(top[c] / 127.0);
+        }
+    }
+}

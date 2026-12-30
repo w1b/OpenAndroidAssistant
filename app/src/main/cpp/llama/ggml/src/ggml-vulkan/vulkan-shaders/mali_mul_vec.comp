@@ -1,0 +1,45 @@
+#version 450
+// Repacked weights x one column. WARPS warps split K between them: with few rows, a single warp per row group
+// keeps too few loads in flight to use the memory bandwidth.
+#extension GL_GOOGLE_include_directive : enable
+#include "mali_mul.glsl"
+
+layout(binding = 1) readonly buffer BS { float b_scale[]; };
+
+shared vec4 part[WARPS * 16];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint warp = gl_LocalInvocationID.y;
+    const uint KB = p.K / 32;
+    const uint group = gl_WorkGroupID.y;
+    const uint a0 = group * KB;
+
+    vec4 s = vec4(0);
+    const uint end = (warp + 1) * KB / WARPS;
+    for (uint kb = warp * KB / WARPS; kb < end; kb++) {
+        const ivec4 y[2] = { b[kb * 2], b[kb * 2 + 1] };
+        [[unroll]] for (uint run = 0; run < RUNS; run++) {
+            ivec4 c = ivec4(0);
+            LOAD_RUN(a0 + kb, run)
+            [[unroll]] for (uint i = 0; i < STEPS; i++) {
+                const uint word = WORD(run, i);
+                c += dot4(ELEMENTS(i), y[word & 1][word >> 1]);
+            }
+            s += vec4(c) * (weight_scale(a0, kb, run, lane) * b_scale[KB * 8 + kb]);
+        }
+    }
+
+    if (WARPS > 1) {
+        part[warp * 16 + lane] = s;
+        barrier();
+        if (warp > 0) {
+            return;
+        }
+        [[unroll]] for (uint i = 1; i < WARPS; i++) {
+            s += part[i * 16 + lane];
+        }
+    }
+    const uint o = group * 16 + lane;
+    if (o < p.stride) d[o] = s;
+}

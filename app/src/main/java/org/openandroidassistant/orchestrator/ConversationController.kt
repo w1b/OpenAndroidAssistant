@@ -21,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -93,6 +94,11 @@ private const val PERF_TAG = "OaaPerf"
 private const val IDLE_HIDE_MS = 12_000L
 /** Trailing silence that ends a turn. */
 private const val TURN_SILENCE_MS = 800L
+
+/** About how long an on-device model stays ready to read, on a phone that's short of memory. */
+private const val STAY_READY_MS = 2_500L
+/** Longer without speech is a pause. */
+private const val SPEAKING_MS = 100L
 /** Give up listening when nobody starts speaking. */
 private const val NO_SPEECH_MS = 8_000L
 private const val MAX_TURN_MS = 120_000L
@@ -629,7 +635,7 @@ constructor(
         // The conversation (and a local model load) starts while the user speaks.
         val convDeferred = async { ensureConversation() }
         val kind = conv?.kind ?: active.kindOrNull() ?: ModelKind.AUDIO_IN
-        val captured = capture(kind) ?: run {
+        val captured = capture(kind) { convDeferred.await() } ?: run {
           audioBus.detachHandoff()
           convDeferred.cancel()
           enterIdle()
@@ -659,7 +665,10 @@ constructor(
               handOff(outcome.handoff)
               return
             }
-            outcome.waitForReply -> input = capture(c.kind) ?: break
+            outcome.waitForReply -> {
+              val asked = c
+              input = capture(c.kind) { asked } ?: break
+            }
           }
         }
         is TurnLoop.Outcome.Failed -> {
@@ -680,7 +689,32 @@ constructor(
     return Captured(speech, transcript.getOrNull()?.asSentence(), typed)
   }
 
+  /** An on-device model reading ahead. */
+  @Volatile private var anticipation: Job? = null
+
+  /**
+   * The user paused after [transcript]. While the app waits to see if they go on, an on-device model can already read
+   * it. Null while they speak: it only gets ready for that.
+   */
+  @Synchronized
+  private fun anticipate(transcript: String?, conversation: suspend () -> Conv?) {
+    val previous = anticipation
+    if (transcript == null && previous?.isActive == true) return
+    previous?.cancel()
+    anticipation =
+      scope.launch {
+        previous?.join()
+        val c = conversation() ?: return@launch
+        if (c.model.isLocal) c.loop.anticipate(transcript?.let { userContent(text = it.asSentence(), note = interruptedNote) })
+      }
+  }
+
+  private fun userContent(audio: AudioSegment? = null, text: String?, note: String?) =
+    UserContent(audio, text, context = listOfNotNull(note, currentTimeContext()).joinToString(" "))
+
   private suspend fun runOneTurn(c: Conv, captured: Captured): TurnLoop.Outcome {
+    anticipation?.cancelAndJoin()
+    anticipation = null
     val exchangeId = ids.getAndIncrement()
     val userEntry =
       when {
@@ -691,10 +725,10 @@ constructor(
     update { it.copy(exchanges = it.exchanges + Exchange(exchangeId, userEntry), liveTranscript = "", waveform = emptyList(), tool = null, answer = null) }
     val note = interruptedNote.also { interruptedNote = null }
     val user =
-      UserContent(
+      userContent(
         audio = if (!captured.typed && c.kind == ModelKind.AUDIO_IN) captured.pcm?.let(AudioSegment::fromShorts) else null,
         text = if (captured.typed || c.kind != ModelKind.AUDIO_IN) captured.text else null,
-        context = listOfNotNull(note, currentTimeContext()).joinToString(" "),
+        note = note,
       )
     val host = Host(exchangeId).also { it.saved += exchangeId to captured }
     val startedAt = SystemClock.elapsedRealtime()
@@ -724,6 +758,8 @@ constructor(
       deliverNotice("There isn't enough credit on your ${c.providerName} account for this model.", detail = error.message)
     } else {
       deliverNotice("Something went wrong with ${c.providerName}.", detail = error.message)
+      // The next one gets another engine if this one is broken.
+      if (c.model.isLocal) endConversation()
     }
     return null
   }
@@ -761,9 +797,9 @@ constructor(
 
   /**
    * Listens for one user turn. Native audio in: audio plus a building waveform. Text-only: a
-   * live transcript. Returns null when nobody spoke.
+   * live transcript. Returns null when nobody spoke. [conversation] is what the turn is for, once it's open.
    */
-  private suspend fun capture(kind: ModelKind): Captured? {
+  private suspend fun capture(kind: ModelKind, conversation: suspend () -> Conv?): Captured? {
     val settings = settingsRepository.current()
     val stream = if (kind == ModelKind.TEXT_ONLY) sttSessions.session(settings)?.openStream() else null
     if (kind == ModelKind.TEXT_ONLY && stream == null) {
@@ -782,9 +818,20 @@ constructor(
     val wave = ArrayDeque<Float>()
     var reason: EndReason? = null
     var transcript = ""
+    var settled = ""
     var wakeSamples = 0
     var heard = false
     val startedAt = SystemClock.elapsedRealtime()
+    val lastSpoke = AtomicLong(0)
+    val stayReady =
+      scope.launch {
+        while (true) {
+          anticipate(null, conversation)
+          delay(STAY_READY_MS)
+          // Not in a pause: what they said may be next, and would have to wait.
+          while (SystemClock.elapsedRealtime() - lastSpoke.get() > SPEAKING_MS) delay(SPEAKING_MS)
+        }
+      }
     try {
       withContext(Dispatchers.IO) {
         audioBus.listenFrames { mic ->
@@ -792,7 +839,13 @@ constructor(
           frame.forEach(pcm::add)
           // The chime, heard by a mic that doesn't cancel it, isn't the user starting to speak.
           val speaking = detector.isSpeech(frame) && (mic.echoCancelled || SystemClock.elapsedRealtime() >= chimeHeardUntil.get())
+          if (speaking) lastSpoke.set(SystemClock.elapsedRealtime())
           stream?.let { transcript = it.accept(frame, speaking) }
+          val paused = stream?.settled.orEmpty()
+          if (paused.isNotBlank() && paused != settled) {
+            settled = paused
+            anticipate(paused, conversation)
+          }
           // Loud enough to be a whisper the voice detector missed counts too.
           if (!mic.wakeWord && (speaking || transcript.isNotBlank() || frame.rms() > WHISPER_RMS)) heard = true
           if (endNow.isCompleted) {
@@ -820,6 +873,7 @@ constructor(
         }
       }
     } finally {
+      stayReady.cancel()
       endTurnNow = null
       detector.close()
     }
