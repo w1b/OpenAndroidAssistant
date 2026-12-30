@@ -5,7 +5,7 @@
 package org.openandroidassistant.data.model
 
 /**
- * A downloadable artifact: the local model, speech recognition, the optional voice. Artifacts live
+ * A downloadable artifact: the local model or speech recognition. Artifacts live
  * under internal storage `<filesDir>/artifacts/<id>/`.
  */
 enum class ArchiveType {
@@ -67,31 +67,8 @@ object Artifacts {
       sha256 = "c7341273f1757b33ccd9e6f8b17007eb81307d26c90d8c36c22efb45fd3d82eb",
     )
 
-  /** Artifact ids of on-device models the app no longer has. */
-  val RETIRED = listOf("gemma-4-e2b-it", "gemma-4-e4b-it", "qwen3.5-0.8b", "qwen3.5-2b", "granite-4.2-3b")
-
-  /**
-   * Stable, full-precision KittenTTS Nano v0.8 model from sherpa-onnx's official arm64 Android
-   * engine package. The APK is a ZIP container and installs dramatically faster on Android than
-   * the release catalog's bzip2 archive; only its architecture-independent model assets are kept.
-   */
-  val KITTEN_TTS_NANO_EN =
-    Artifact(
-      id = "kitten-tts-nano-en-v0-8-fp32",
-      displayName = "KittenTTS Nano English",
-      url =
-        "https://huggingface.co/csukuangfj2/sherpa-onnx-apk/resolve/main/" +
-          "tts-engine-new/1.13.4/" +
-          "sherpa-onnx-1.13.4-arm64-v8a-eng-tts-engine-kitten-nano-en-v0_8-fp32.apk",
-      fileName = "kitten-nano-en-v0_8-fp32.apk",
-      sizeBytes = 82_037_420L,
-      archiveType = ArchiveType.ZIP,
-      extractDir = "model",
-      archivePrefix = "assets/kitten-nano-en-v0_8-fp32/",
-      sha256 = "11bf7627512fcd68054698c3448455ef3745533d37941f2fddcbc21a9a6966fe",
-      requiredFiles =
-        listOf("model.fp32.onnx", "voices.bin", "tokens.txt", "espeak-ng-data/phontab"),
-    )
+  /** Artifact ids of on-device models and voices the app no longer has. */
+  val RETIRED = listOf("gemma-4-e2b-it", "gemma-4-e4b-it", "qwen3.5-0.8b", "qwen3.5-2b", "granite-4.2-3b", "kitten-tts-nano-en-v0-8-fp32")
 
   /**
    * NVIDIA Parakeet TDT 0.6B v3 (int8) for sherpa-onnx: transcripts, voice approval, history.

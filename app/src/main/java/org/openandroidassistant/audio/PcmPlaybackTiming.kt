@@ -72,8 +72,8 @@ internal fun Pcm16Audio.audibleFrameWindow(
 
 /**
  * Cuts what the engine puts around speech so sentences join at a pause the app controls.
- * KittenTTS starts most clips with ~0.25 s of padding, including a faint breath (about −45 dBFS)
- * followed by a dip just before the first word. The cut goes to the quietest point within
+ * Paradee puts ~0.3 s before most clips and up to 0.9 s after them; a faint breath and a dip can come
+ * just before the first word. The cut goes to the quietest point within
  * [lookBackMs] of the first loud frame, so a soft onset such as "s" or "h" is kept. The end keeps
  * the decay until it falls below the quiet level.
  */

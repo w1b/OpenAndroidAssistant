@@ -1,0 +1,10 @@
+Paradee inference engine
+Copyright 2026 OpenAndroidAssistant contributors. Source code: AGPL-3.0-or-later (scripts/paradee/convert_weights.py: Apache-2.0).
+
+The model it runs, and the graph the code follows, are Paradee-8M v1.3 by Sahil Mahendrakar
+(https://github.com/sahilmahendrakar/paradee, https://huggingface.co/sahilmahendrakar/Paradee-8M-v1.3), licensed under
+Apache-2.0 (LICENSE.paradee-apache-2.0). Paradee is distilled from Kokoro-82M by hexgrad (Apache-2.0), which builds on
+StyleTTS 2 and iSTFTNet.
+
+app/src/main/assets/paradee.prd is a modified form of the released file onnx/paradee.onnx: the weights are quantised to 8 bits, voice-dependent
+values are computed in advance, and everything is laid out for memory mapping (scripts/paradee/convert_weights.py).

@@ -17,13 +17,32 @@ class SettingsDefaultsTest {
   private val defaults = AssistantSettings.getDefaultInstance()
 
   @Test
+  fun paradeeIsTheVoiceUnlessAnotherWasChosenOrThePhoneIsNotInEnglish() {
+    val before = java.util.Locale.getDefault()
+    try {
+      java.util.Locale.setDefault(java.util.Locale.US)
+      fun provider(change: AssistantSettings.Builder.() -> Unit) = AssistantSettings.newBuilder().apply(change).build().effectiveTtsProvider
+      assertEquals(TtsProviderType.TTS_PROVIDER_PARADEE, provider {})
+      assertEquals(TtsProviderType.TTS_PROVIDER_ANDROID, provider { ttsProvider = TtsProviderType.TTS_PROVIDER_ANDROID })
+      assertEquals(TtsProviderType.TTS_PROVIDER_ANDROID, provider { ttsEngine = "com.example.tts" })
+      assertEquals(TtsProviderType.TTS_PROVIDER_ANDROID, provider { ttsLanguage = "fr-FR" })
+      // 2 was KittenTTS: that choice of a voice on the phone carries over.
+      assertEquals(TtsProviderType.TTS_PROVIDER_PARADEE, provider { ttsProviderValue = 2 })
+      java.util.Locale.setDefault(java.util.Locale.GERMANY)
+      assertEquals(TtsProviderType.TTS_PROVIDER_ANDROID, provider {})
+      assertEquals(TtsProviderType.TTS_PROVIDER_PARADEE, provider { ttsProvider = TtsProviderType.TTS_PROVIDER_PARADEE })
+    } finally {
+      java.util.Locale.setDefault(before)
+    }
+  }
+
+  @Test
   fun zeroValuesMeanTheDesignDefaults() {
     assertEquals(ModelProvider.PROVIDER_OPENROUTER, defaults.effectiveProvider)
     assertEquals("google/gemini-3.8-flash", defaults.effectiveOpenRouterModel)
     assertEquals("high", defaults.effectiveOpenRouterReasoning)
     assertEquals("gpt-6.1-sol", defaults.effectiveOpenAiModel)
     assertEquals("low", defaults.effectiveOpenAiReasoning)
-    assertEquals(TtsProviderType.TTS_PROVIDER_ANDROID, defaults.effectiveTtsProvider)
     assertFalse(defaults.localFallbackEnabled)
     assertEquals(org.openandroidassistant.proto.HistoryMode.HISTORY_TEXT_AND_VOICE, defaults.history)
   }

@@ -37,7 +37,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.openandroidassistant.data.settings.SettingsRepository
-import org.openandroidassistant.data.settings.effectiveKittenTtsVoice
+import org.openandroidassistant.data.settings.effectiveParadeeVoice
 import org.openandroidassistant.data.settings.effectiveTtsPlaybackSpeed
 import org.openandroidassistant.data.settings.effectiveTtsProvider
 import org.openandroidassistant.proto.AssistantSettings
@@ -48,7 +48,7 @@ private const val PERF_TAG = "OaaPerf"
 private const val FADE_MS = 150
 
 /**
- * Speech output: Android TTS or on-device KittenTTS produces PCM, then an
+ * Speech output: Android TTS or the app's own voice, Paradee, produces PCM, then an
  * [AudioTrack] the host fully controls plays it. That makes interruption a fast *fade*, not a
  * hard cut, and keeps playback epoch-tagged. `USAGE_ASSISTANT` lets AEC identify device playback.
  */
@@ -58,7 +58,7 @@ class TtsSpeaker
 constructor(
   @ApplicationContext private val context: Context,
   private val settingsRepository: SettingsRepository,
-  private val kittenTts: KittenTtsSynthesizer,
+  private val paradee: ParadeeTtsSynthesizer,
 ) {
   private var tts: TextToSpeech? = null
   private var initializedEngine: String? = null
@@ -144,10 +144,10 @@ constructor(
     val startedAt = SystemClock.elapsedRealtime()
     val settings = settingsRepository.current()
     val ready =
-      if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
-        kittenTts.prewarm()
+      if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE) {
+        paradee.prewarm()
       } else {
-        ensureAndroidTts(settings) != null || kittenTts.prewarm()
+        ensureAndroidTts(settings) != null || paradee.prewarm()
       }
     Log.i(
       PERF_TAG,
@@ -194,7 +194,7 @@ constructor(
     unavailableEngineKey = null
     val audio =
       synthMutex.withLock {
-        if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) kittenTts.synthesize(text, settings.effectiveKittenTtsVoice, settings.effectiveTtsPlaybackSpeed)
+        if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE) paradee.synthesize(text, settings.effectiveParadeeVoice, settings.effectiveTtsPlaybackSpeed)
         else synthesizeWithAndroid(text, settings)
       } ?: return false
     fadeOut()
@@ -244,39 +244,38 @@ constructor(
   }
 
   private fun locale(settings: AssistantSettings): Locale =
-    if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
-      Locale.US // English fallback while the Kitten model is unavailable.
+    if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE) {
+      Locale.US // English fallback if Paradee fails.
     } else {
       settings.ttsLanguage.takeIf { it.isNotEmpty() }?.let(Locale::forLanguageTag) ?: Locale.getDefault()
     }
 
   private suspend fun synthesize(text: String, settings: AssistantSettings): Pcm16Audio? {
-    if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
-      kittenTts.synthesize(
+    if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE) {
+      paradee.synthesize(
           text = text,
-          voice = settings.effectiveKittenTtsVoice,
+          voice = settings.effectiveParadeeVoice,
           speed = settings.effectiveTtsPlaybackSpeed,
         )
         ?.let { return it }
     } else {
       synthesizeWithAndroid(text, settings)?.let {
-        // A working Android engine does not need the optional neural model retained.
-        kittenTts.releaseIfLoaded()
+        // A working Android engine does not need the app's own voice kept loaded.
+        paradee.releaseIfLoaded()
         return it
       }
       // GrapheneOS and other privacy-focused builds may intentionally have no system TTS
-      // service. If the optional local model is installed, stay fully functional rather than
-      // leaving a completed response silent.
-      Log.i(TAG, "Android TTS unavailable; falling back to KittenTTS")
-      kittenTts
+      // service. Speak with the app's own voice rather than leaving a completed response silent.
+      Log.i(TAG, "Android TTS unavailable; falling back to Paradee")
+      paradee
         .synthesize(
           text = text,
-          voice = settings.effectiveKittenTtsVoice,
+          voice = settings.effectiveParadeeVoice,
           speed = settings.effectiveTtsPlaybackSpeed,
         )
         ?.let { return it }
     }
-    return if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
+    return if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE) {
       synthesizeWithAndroid(text, settings)
     } else {
       null

@@ -92,10 +92,11 @@ enum HistoryMode {
 }
 
 enum TtsProviderType {
-  // Default: Android's text-to-speech engine.
+  // Default: Paradee on phones set to English, else Android's text-to-speech engine.
   TTS_PROVIDER_UNSPECIFIED = 0;
   TTS_PROVIDER_ANDROID = 1;
-  TTS_PROVIDER_KITTEN_NANO = 2;
+  // Was KittenTTS, which Paradee replaced.
+  TTS_PROVIDER_PARADEE = 2;
 }
 
 // Per-tool user preferences, keyed by tool id in AssistantSettings.tool_prefs.
@@ -187,8 +188,8 @@ message AssistantSettings {
   map<string, ToolPrefs> tool_prefs = 70;
 
   // ---------------------------------------------------------------- speech
-  // 80, 81: the speech-to-text engine and language, before there was one recognizer.
-  reserved 80, 81;
+  // 80, 81: the speech-to-text engine and language, before there was one recognizer. 86: the KittenTTS voice.
+  reserved 80, 81, 86;
   TtsProviderType tts_provider = 82;
   // BCP-47 tag for Android text-to-speech. Empty: system default.
   string tts_language = 83;
@@ -196,8 +197,8 @@ message AssistantSettings {
   string tts_engine = 84;
   // 0: 1.5x.
   float tts_playback_speed = 85;
-  // KittenTTS voice name. Empty: Hugo.
-  string kitten_tts_voice = 86;
+  // Paradee voice name. Empty: Heart.
+  string paradee_voice = 89;
   // Voice name in the Android text-to-speech engine. Empty: the engine's own choice.
   string tts_voice = 88;
   // Inverted so the zero value keeps the reply lighting up in sync with speech.

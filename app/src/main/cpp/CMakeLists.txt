@@ -83,3 +83,6 @@ else()
   target_include_directories(omni PRIVATE ${JNI_INCLUDE_DIRS})
 endif()
 target_link_options(omni PRIVATE -Wl,--exclude-libs,ALL -Wl,--gc-sections)
+
+# libparadee.so, the voice.
+add_subdirectory(paradee)

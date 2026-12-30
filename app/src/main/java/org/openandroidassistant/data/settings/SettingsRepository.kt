@@ -57,7 +57,7 @@ object SettingsDefaults {
   const val TTS_PLAYBACK_SPEED = 1.5f
   const val NOMINATIM_URL = "https://nominatim.openstreetmap.org"
   const val JINA_URL = "https://r.jina.ai"
-  const val KITTEN_TTS_VOICE = "Hugo"
+  const val PARADEE_VOICE = "Heart"
 }
 
 @Singleton
@@ -228,16 +228,25 @@ val AssistantSettings.effectiveUnits: UnitSystem
 
 val AssistantSettings.effectiveTtsProvider: TtsProviderType
   get() =
-    if (ttsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) ttsProvider
-    else TtsProviderType.TTS_PROVIDER_ANDROID
+    when (ttsProvider) {
+      TtsProviderType.TTS_PROVIDER_ANDROID,
+      TtsProviderType.TTS_PROVIDER_PARADEE -> ttsProvider
+      // Paradee speaks only English, and someone who picked an Android engine or voice keeps it.
+      else ->
+        if (ttsEngine.isEmpty() && ttsVoice.isEmpty() && ttsLanguage.ifEmpty { java.util.Locale.getDefault().language }.startsWith("en")) {
+          TtsProviderType.TTS_PROVIDER_PARADEE
+        } else {
+          TtsProviderType.TTS_PROVIDER_ANDROID
+        }
+    }
 
 val AssistantSettings.effectiveTtsPlaybackSpeed: Float
   get() =
     if (ttsPlaybackSpeed.isFinite() && ttsPlaybackSpeed > 0f) ttsPlaybackSpeed.coerceIn(0.5f, 2f)
     else SettingsDefaults.TTS_PLAYBACK_SPEED
 
-val AssistantSettings.effectiveKittenTtsVoice: String
-  get() = kittenTtsVoice.ifEmpty { SettingsDefaults.KITTEN_TTS_VOICE }
+val AssistantSettings.effectiveParadeeVoice: String
+  get() = paradeeVoice.ifEmpty { SettingsDefaults.PARADEE_VOICE }
 
 val AssistantSettings.effectiveSpeechHighlightingEnabled: Boolean
   get() = !speechHighlightingDisabled

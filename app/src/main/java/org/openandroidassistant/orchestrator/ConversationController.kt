@@ -482,7 +482,7 @@ constructor(
   private suspend fun ensureConversation(): Conv? {
     val settings = settingsRepository.current()
     normalizerLocale =
-      if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) "en-US"
+      if (settings.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE) "en-US"
       else settings.ttsLanguage.ifEmpty { "en" }
     highlightSpeech = settings.effectiveSpeechHighlightingEnabled
     update { it.copy(highlightSpeech = highlightSpeech) }

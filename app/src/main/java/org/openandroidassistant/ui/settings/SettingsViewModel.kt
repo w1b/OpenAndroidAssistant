@@ -11,7 +11,6 @@ import org.openandroidassistant.proto.TtsProviderType
 import org.openandroidassistant.data.settings.effectiveTtsProvider
 import org.openandroidassistant.audio.TtsSpeaker
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -78,9 +77,6 @@ constructor(
 
   val speechModel: StateFlow<DownloadState> =
     downloads.state(Artifacts.SPEECH).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadState.NotInstalled)
-
-  val kittenVoice: StateFlow<DownloadState> =
-    downloads.state(Artifacts.KITTEN_TTS_NANO_EN).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DownloadState.NotInstalled)
 
   /** Bumped when returning to the app, so access states re-read. */
   val accessRevision = MutableStateFlow(0)
@@ -192,20 +188,16 @@ constructor(
         repository.update(change)
         loadVoices()
         val s = repository.current()
-        val kitten = s.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO
-        if (kitten && downloads.state(Artifacts.KITTEN_TTS_NANO_EN).first() !is DownloadState.Installed) {
-          _voiceCheck.value = null
-          return@launch
-        }
-        val name = if (kitten) "KittenTTS" else engineInUse(s)?.let { _engines.value[it] }
+        val paradee = s.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE
+        val name = if (paradee) "Paradee" else engineInUse(s)?.let { _engines.value[it] }
         if (name == null) {
-          _voiceCheck.value = InstanceCheck("No text-to-speech engine is installed on this phone. Until there is one, KittenTTS speaks if it's downloaded.", problem = true)
+          _voiceCheck.value = InstanceCheck("No text-to-speech engine is installed on this phone. Until there is one, Paradee speaks.", problem = true)
           return@launch
         }
         _voiceCheck.value = InstanceCheck("Trying $name…", problem = false)
         _voiceCheck.value =
           if (tts.trySample("Hi, I'm Yap. This is how I sound.")) InstanceCheck("Speaking with $name.", problem = false)
-          else InstanceCheck("$name didn't speak. Until it works, the assistant uses ${if (kitten) "Android text-to-speech" else "KittenTTS if it's downloaded"}.", problem = true)
+          else InstanceCheck("$name didn't speak. Until it works, the assistant uses ${if (paradee) "Android text-to-speech" else "Paradee"}.", problem = true)
       }
   }
 
@@ -257,8 +249,7 @@ constructor(
     when (which) {
       "llm" -> downloads.enqueue(Artifacts.OMNI)
       "ears" -> downloads.enqueue(Artifacts.OMNI_EARS)
-      "stt" -> downloads.enqueue(Artifacts.SPEECH)
-      else -> downloads.enqueue(Artifacts.KITTEN_TTS_NANO_EN)
+      else -> downloads.enqueue(Artifacts.SPEECH)
     }
 
   // ---------------------------------------------------------------- about you, history

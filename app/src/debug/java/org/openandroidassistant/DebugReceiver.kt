@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 import org.openandroidassistant.data.settings.Secret
 import org.openandroidassistant.data.settings.SecretStore
 import org.openandroidassistant.data.settings.SettingsRepository
+import org.openandroidassistant.data.settings.effectiveParadeeVoice
 import org.openandroidassistant.data.settings.effectiveTtsPlaybackSpeed
 import org.openandroidassistant.orchestrator.ConversationController
 import org.openandroidassistant.proto.ModelProvider
@@ -36,7 +37,7 @@ class DebugReceiver : BroadcastReceiver() {
   @Inject lateinit var secrets: SecretStore
   @Inject lateinit var settings: SettingsRepository
   @Inject lateinit var controller: ConversationController
-  @Inject lateinit var kitten: org.openandroidassistant.audio.KittenTtsSynthesizer
+  @Inject lateinit var paradee: org.openandroidassistant.audio.ParadeeTtsSynthesizer
   @Inject lateinit var tts: org.openandroidassistant.audio.TtsSpeaker
   @Inject lateinit var normalizer: org.openandroidassistant.audio.SpeechNormalizer
 
@@ -105,7 +106,7 @@ class DebugReceiver : BroadcastReceiver() {
     }
   }
 
-  /** Synthesizes each sentence of [text] with KittenTTS and writes raw PCM to cache/tts_dump/, logging timings. */
+  /** Synthesizes each sentence of [text] with Paradee and writes raw PCM to cache/tts_dump/, logging timings. */
   private suspend fun ttsDump(context: Context, text: String) {
     val dir = context.cacheDir.resolve("tts_dump").apply { deleteRecursively(); mkdirs() }
     val chunker = org.openandroidassistant.orchestrator.SentenceChunker()
@@ -113,9 +114,10 @@ class DebugReceiver : BroadcastReceiver() {
     val spoken = normalizer.normalize(text, "en")
     val sentences = chunker.take(spoken).map { it.second } + listOfNotNull(chunker.rest(spoken)?.second)
     val speed = settings.current().effectiveTtsPlaybackSpeed
+    val voice = settings.current().effectiveParadeeVoice
     sentences.forEachIndexed { i, sentence ->
       val start = android.os.SystemClock.elapsedRealtime()
-      val audio = kitten.synthesize(sentence.trim(), "Hugo", speed) ?: return
+      val audio = paradee.synthesize(sentence.trim(), voice, speed) ?: return
       val ms = android.os.SystemClock.elapsedRealtime() - start
       dir.resolve("$i.pcm").writeBytes(audio.bytes)
       Log.i("TtsDump", "i=$i rate=${audio.sampleRate} synth_ms=$ms audio_ms=${audio.bytes.size * 500L / audio.sampleRate} speed=$speed text=${sentence.trim()}")

@@ -40,8 +40,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import java.util.Locale
-import org.openandroidassistant.audio.KITTEN_TTS_VOICES
-import org.openandroidassistant.data.settings.effectiveKittenTtsVoice
+import org.openandroidassistant.audio.PARADEE_VOICES
+import org.openandroidassistant.data.settings.effectiveParadeeVoice
 import org.openandroidassistant.BuildConfig
 import org.openandroidassistant.data.model.DownloadState
 import org.openandroidassistant.data.settings.Secret
@@ -396,13 +396,12 @@ fun WebSettings(vm: SettingsViewModel, onBack: () -> Unit) {
 fun SpeechSettings(vm: SettingsViewModel, onBack: () -> Unit) {
   val s by vm.settings.collectAsState()
   val stt by vm.speechModel.collectAsState()
-  val kitten by vm.kittenVoice.collectAsState()
   SettingsPage("Speech", onBack) {
     SectionHeader("Voice")
     ChoiceGroup(
       listOf(
+        Choice(TtsProviderType.TTS_PROVIDER_PARADEE, "Paradee", "A natural voice that comes with the app, English only"),
         Choice(TtsProviderType.TTS_PROVIDER_ANDROID, "Android text-to-speech", "Your phone's voice engine"),
-        Choice(TtsProviderType.TTS_PROVIDER_KITTEN_NANO, "KittenTTS", "A more natural voice that runs on your phone, English only"),
       ),
       s.effectiveTtsProvider,
     ) { p -> vm.chooseVoice { it.setTtsProvider(p) } }
@@ -411,12 +410,8 @@ fun SpeechSettings(vm: SettingsViewModel, onBack: () -> Unit) {
     val check by vm.voiceCheck.collectAsState()
     LaunchedEffect(s.effectiveTtsProvider) { vm.loadVoices() }
     check?.let { Text(it.text, color = if (it.problem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) }
-    if (s.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_KITTEN_NANO) {
-      if (kitten !is DownloadState.Installed) Explanation("Until it's downloaded, the assistant uses Android text-to-speech.")
-      DownloadRow(kitten, downloadLabel = "Download KittenTTS (82 MB)", installedText = "KittenTTS is downloaded.") { vm.download("kitten") }
-      if (kitten is DownloadState.Installed) {
-        VoiceRow(s.effectiveKittenTtsVoice, KITTEN_TTS_VOICES.keys.map { it to it }) { v -> vm.chooseVoice { it.setKittenTtsVoice(v) } }
-      }
+    if (s.effectiveTtsProvider == TtsProviderType.TTS_PROVIDER_PARADEE) {
+      VoiceRow(s.effectiveParadeeVoice, PARADEE_VOICES.map { (name, voice) -> name to voice.label }) { v -> vm.chooseVoice { it.setParadeeVoice(v) } }
     } else {
       if (engines.size > 1) PickRow("Engine", vm.engineInUse(s).orEmpty(), engines.toList()) { e -> vm.chooseVoice { it.setTtsEngine(e).clearTtsVoice() } }
       if (voices.size > 1) VoiceRow(s.ttsVoice.takeIf { v -> voices.any { it.name == v } }.orEmpty(), listOf("" to "The engine's choice") + voiceNames(voices)) { v -> vm.chooseVoice { it.setTtsVoice(v) } }
@@ -505,7 +500,7 @@ fun AboutAppSettings(onBack: () -> Unit) {
     Explanation("OpenAndroidAssistant ${BuildConfig.VERSION_NAME}")
     Explanation("Free software under the GNU Affero General Public License, version 3.")
     Text(
-      "The on-device model is LFM3 Omni by Liquid AI (LFM Open License v1.0), run by llama.cpp. Speech recognition uses NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0) and the optional voice uses KittenTTS, both through sherpa-onnx.",
+      "The on-device model is LFM3 Omni by Liquid AI (LFM Open License v1.0), run by llama.cpp. Speech recognition uses NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0) through sherpa-onnx. The voice is Paradee-8M by Sahil Mahendrakar (Apache License 2.0).",
       style = MaterialTheme.typography.bodyMedium,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),

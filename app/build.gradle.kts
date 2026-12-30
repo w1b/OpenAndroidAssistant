@@ -35,7 +35,7 @@ android {
     externalNativeBuild {
       cmake {
         abiFilters += abi?.let(::listOf) ?: listOf("arm64-v8a", "x86_64")
-        targets += "omni"
+        targets += listOf("omni", "paradee")
         // Release in debug builds too: unoptimized, it takes minutes to answer.
         arguments += "-DCMAKE_BUILD_TYPE=Release"
         // A llama.cpp checkout to build instead of the pinned download (src/main/cpp/CMakeLists.txt).
@@ -63,6 +63,8 @@ android {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
   }
+  // The voice's files are mapped straight from the APK.
+  androidResources { noCompress += listOf("prd", "bin") }
   buildFeatures {
     compose = true
     buildConfig = true
