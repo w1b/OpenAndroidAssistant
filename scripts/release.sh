@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Publishes the version in app/build.gradle.kts as a GitHub release. Commit and push main first.
-# GitHub builds the APK; this checks where it came from, signs it here and uploads it.
+# Asks for the release key's passphrase first, then needs nobody: GitHub builds the APK, and this
+# checks where it came from, signs it here and uploads it.
 # Usage: scripts/release.sh "<release notes>"
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,6 +18,9 @@ git fetch --quiet origin main --tags
 git diff --quiet HEAD || fail "There are uncommitted changes"
 [[ $(git rev-parse HEAD) == "$(git rev-parse origin/main)" ]] || fail "HEAD is not what's on origin/main"
 ! gh release view "$tag" --repo "$repo" &>/dev/null || fail "$tag is already released"
+
+# Before the tag goes up, so a wrong passphrase leaves nothing behind. Never exported or written down.
+passphrase=$(scripts/ask-passphrase.sh "Release $tag")
 
 # A lightweight tag, since an annotated one would record who made it and their time zone.
 if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
@@ -42,7 +46,7 @@ gh attestation verify "$work/unsigned.apk" --repo "$repo" --source-ref "refs/tag
   --source-digest "$(git rev-parse HEAD)" --signer-workflow "$repo/.github/workflows/release.yml" >/dev/null
 
 apk=$work/OpenAndroidAssistant-$tag.apk
-scripts/sign-apk.sh "$work/unsigned.apk" "$apk"
+scripts/sign-apk.sh --passphrase-stdin "$work/unsigned.apk" "$apk" <<<"$passphrase"
 
 # Not a pre-release: Obtainium and the README's download link skip those.
 gh release create "$tag" "$apk" --repo "$repo" --verify-tag --title "$tag" --notes "$notes"
